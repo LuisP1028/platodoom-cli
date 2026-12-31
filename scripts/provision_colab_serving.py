@@ -60,13 +60,20 @@ from curation.api_client import (
     route_gpu_for_multi_model_agents,
 )
 from platodoom.leases import (
+    ColabGPUBusyError,
+    acquire_colab_gpu_lock,
     acquire_lease,
+    heartbeat_colab_gpu_lock,
+    inspect_colab_gpu_lock,
     inspect_endpoint_leases,
     is_pid_alive as _leases_is_pid_alive,
     list_all_endpoint_leases,
     mark_endpoint_forced_offline,
     migrate_endpoint_leases,
+    register_vllm_endpoint_presence,
+    release_colab_gpu_lock,
     release_lease,
+    transfer_colab_gpu_lock_owner,
     try_claim_idle_gpu_for_switch,
 )
 
@@ -1723,6 +1730,69 @@ def _request_remote_colab_shutdown(
         }
 
 
+def _build_optional_gcs_store_for_4plane_lock(
+    repo_dir: Optional[Path | str] = None,
+    *,
+    gcs: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[Any]:
+    """
+    Resolves an optional `FilmsGCSStore` for 4-Plane Lock remote GCS checks (Planes 1–2)
+    ONLY when a GCS bucket is configured AND local credentials exist on disk / ADC.
+    Never fails offline/vLLM-only callers (Planes 2 local flocks + Plane 3 + Plane 4 always run).
+    """
+    if gcs is not None:
+        return gcs
+    try:
+        bucket, project_id = _resolve_configured_gcs_bucket_and_project(repo_dir)
+    except Exception:
+        return None
+    if not bucket:
+        return None
+    eff_env = dict(env) if env is not None else dict(os.environ)
+    cred_candidates: List[Path] = []
+    raw_gac = str(eff_env.get("GOOGLE_APPLICATION_CREDENTIALS") or "").strip()
+    if raw_gac:
+        cred_candidates.append(Path(raw_gac).expanduser())
+    cred_candidates.append(Path.home() / ".config" / "gcloud" / "application_default_credentials.json")
+    cred_candidates.append(Path.home() / ".platodoom" / "films" / "gcs_credentials.json")
+    if not any(p.is_file() for p in cred_candidates):
+        return None
+    try:
+        from platodoom.gcs_storage import FilmsGCSStore
+
+        return FilmsGCSStore(bucket=bucket, project_id=project_id, env=eff_env)
+    except Exception:
+        return None
+
+
+def _acquire_vllm_gpu_lock(
+    *,
+    launch_mode: str,
+    effective_slug: str,
+    model_alias: Optional[str] = None,
+    repo_dir: Optional[Path | str] = None,
+    gcs: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+    adopt_session_id: Optional[str] = None,
+    health_probe_fn: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Enforces the Cross-Process 4-Plane 1-GPU Exclusivity Lock before cold vLLM GPU provisioning."""
+    eff_gcs = _build_optional_gcs_store_for_4plane_lock(repo_dir=repo_dir, gcs=gcs, env=env)
+    return acquire_colab_gpu_lock(
+        owner_entrypoint="provision_colab_serving",
+        notebook_name="serve_sandcastle_vllm.ipynb",
+        launch_mode=launch_mode,
+        phase="vllm_serving",
+        target_id=effective_slug,
+        remote_state_ref=f"vllm:{effective_slug}",
+        gcs=eff_gcs,
+        env=env,
+        adopt_session_id=adopt_session_id,
+        health_probe_fn=health_probe_fn,
+    )
+
+
 def terminate_directory_daemon(
     repo_dir: Optional[Path | str] = None,
     timeout_sec: float = 5.0,
@@ -1855,6 +1925,25 @@ def terminate_directory_daemon(
         include_global=False,
         session_slug=session_slug,
     )
+    try:
+        cur_gpu_lock = inspect_colab_gpu_lock()
+        if isinstance(cur_gpu_lock, Mapping) and str(cur_gpu_lock.get("phase") or "").strip().lower() == "vllm_serving":
+            lock_target = str(cur_gpu_lock.get("target_id") or "").strip()
+            lock_pid = cur_gpu_lock.get("owner_pid")
+            lock_ref = str(cur_gpu_lock.get("remote_state_ref") or "").strip()
+            if (
+                lock_target == effective_slug
+                or (pid is not None and lock_pid == pid)
+                or lock_ref == f"vllm:{effective_slug}"
+                or (reg_ep_url and lock_ref == reg_ep_url)
+            ):
+                release_colab_gpu_lock(
+                    str(cur_gpu_lock.get("session_id") or ""),
+                    terminal_verified=bool(remote_shutdown.get("ok")),
+                    reason=f"terminate_directory_daemon:{effective_slug}",
+                )
+    except Exception:
+        pass
     return {
         "ok": True,
         "terminated": terminated,
@@ -3613,7 +3702,11 @@ cell6_monitor_state = {
 if _should_run_monitor_loop:
     _mon_interval_sec = max(0.05, float(os.environ.get("PLATODOOM_CELL6_MONITOR_INTERVAL_SEC") or "25.0"))
     _hb_log_interval_sec = max(0.05, float(os.environ.get("PLATODOOM_CELL6_HEARTBEAT_LOG_INTERVAL_SEC") or "90.0"))
-    _max_idle_sec = max(0.0, float(os.environ.get("PLATODOOM_CELL6_MAX_IDLE_SEC") or "0.0"))
+    _raw_max_idle_env = os.environ.get("PLATODOOM_CELL6_MAX_IDLE_SEC")
+    _max_idle_sec = max(
+        0.0,
+        float(_raw_max_idle_env.strip() if (_raw_max_idle_env is not None and _raw_max_idle_env.strip()) else "1800.0"),
+    )
     _fail_threshold = max(1, int(os.environ.get("PLATODOOM_CELL6_FAILURE_THRESHOLD") or "3"))
     _max_output_lines = max(1, int(os.environ.get("PLATODOOM_CELL6_MAX_OUTPUT_LINES") or "24"))
 
@@ -3850,7 +3943,7 @@ if _should_run_monitor_loop:
                 )
                 _c6_emit_status(_line, force=(cell6_monitor_state["ticks"] == 1), state_sig=(_h_status or "ok", _backend_up, _tun_txt))
 
-                # Optional operator-configured max idle-traffic ceiling (disabled by default: 0.0)
+                # Operator-configurable max idle-traffic ceiling (default 1800.0s / 30 min; set 0.0 to opt out)
                 if _max_idle_sec > 0.0 and _inflight_now == 0 and _leases_now == 0 and _idle_inf_now >= _max_idle_sec:
                     cell6_monitor_state["exit_reason"] = "idle_ceiling_exceeded"
                     _idle_msg = (
@@ -5610,11 +5703,28 @@ def spawn_directory_keepalive_daemon(
     gguf_repo_id: Optional[str] = None,
     gguf_file: Optional[str] = None,
     max_model_len: Optional[int] = None,
+    gcs: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+    health_probe_fn: Optional[Callable[..., Any]] = None,
+    gpu_lock_session_id: Optional[str] = None,
 ) -> int:
     """Spawns the persistent per-directory or interactive-session Keep-Alive Daemon in a detached session and returns its PID."""
     project_root = resolve_project_root(repo_dir)
     dir_slug = compute_dir_slug(project_root)
     effective_slug = str(session_slug).strip() if (session_slug and str(session_slug).strip()) else dir_slug
+
+    # Mandatory 4-Plane 1-GPU Exclusivity Lock BEFORE spawning detached daemon (atomic Parent->Daemon PID transfer)
+    gpu_lock_res = _acquire_vllm_gpu_lock(
+        launch_mode="autorun",
+        effective_slug=effective_slug,
+        model_alias=model_alias,
+        repo_dir=project_root,
+        gcs=gcs,
+        env=env,
+        adopt_session_id=gpu_lock_session_id,
+        health_probe_fn=health_probe_fn,
+    )
+    gpu_lock_sid = str(gpu_lock_res["session_id"])
     effective_gpu = str(
         gpu_override
         or (gpu_profile or {}).get("override_mode")
@@ -5692,15 +5802,35 @@ def spawn_directory_keepalive_daemon(
         daemon_env["SANDCASTLE_VLLM_API_KEY"] = effective_bearer
     if max_parallel_agents is not None:
         daemon_env["SANDCASTLE_MAX_PARALLEL_AGENTS"] = str(int(max_parallel_agents))
-    with log_path.open("a", encoding="utf-8") as log_fh:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(REPO_ROOT),
-            env=daemon_env,
-            stdout=log_fh,
-            stderr=log_fh,
-            start_new_session=True,
+    daemon_env["PLATODOOM_GPU_LOCK_SESSION_ID"] = gpu_lock_sid
+    try:
+        with log_path.open("a", encoding="utf-8") as log_fh:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(REPO_ROOT),
+                env=daemon_env,
+                stdout=log_fh,
+                stderr=log_fh,
+                start_new_session=True,
+            )
+    except Exception:
+        if not gpu_lock_res.get("adopted"):
+            release_colab_gpu_lock(
+                gpu_lock_sid,
+                pre_boot_abort=True,
+                reason="spawn_keepalive_daemon_popen_failed",
+                env=env,
+            )
+        raise
+    try:
+        transfer_colab_gpu_lock_owner(
+            gpu_lock_sid,
+            expected_owner_pid=os.getpid(),
+            new_owner_pid=int(proc.pid),
+            env=env,
         )
+    except Exception:
+        pass
     if callable(getattr(proc, "wait", None)):
         threading.Thread(target=proc.wait, name=f"reap-colab-daemon-{proc.pid}", daemon=True).start()
     update_registry_status(
@@ -6070,9 +6200,14 @@ def prepare_manual_colab_notebook(
     max_model_len: Optional[int] = None,
     attempt_drive_sync: bool = True,
     drive_timeout_budget_sec: float = 10.0,
+    gcs: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+    health_probe_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
-    FS-032 Part 1 State 1 orchestrator for Manual Colab launch:
+    FS-032 Part 1 State 1 orchestrator for Manual Colab launch (gated by 4-Plane 1-GPU Lock):
+    0. Enforces the Cross-Process 4-Plane 1-GPU Exclusivity Lock (`launch_mode="open_tab"`)
+       BEFORE synthesizing local `.ipynb` or syncing to Google Drive (`COLAB_GPU_BUSY`).
     1. Mints a session-scoped `sk-plato-<64hex>` bearer token if none was supplied.
     2. Synthesizes the complete 7-cell `.ipynb` payload ONCE in memory.
     3. Atomically writes the local `0o600` `.ipynb` FIRST (`<= 2.0 s` budget).
@@ -6087,117 +6222,138 @@ def prepare_manual_colab_notebook(
     eff_max_len = int(max_model_len) if (max_model_len is not None and int(max_model_len) > 0) else None
     eff_token = str(bearer_token or "").strip() or f"sk-plato-{secrets.token_hex(32)}"
 
+    gpu_lock_res = _acquire_vllm_gpu_lock(
+        launch_mode="open_tab",
+        effective_slug=effective_slug,
+        model_alias=effective_model,
+        repo_dir=project_root,
+        gcs=gcs,
+        env=env,
+        health_probe_fn=health_probe_fn,
+    )
+    gpu_lock_sid = str(gpu_lock_res["session_id"])
+
     try:
-        gpu_profile = read_gpu_routing_profile(
-            repo_dir=project_root,
-            gpu_override=gpu_override,
-            session_slug=effective_slug,
-            model_alias=effective_model,
-            stack_preset=stack_preset,
-            stack_models=list(stack_models) if stack_models else None,
-            agent_counts=agent_counts,
-            model_allocations=model_allocations,
-            engine_preference=norm_engine,
-            enable_vision=enable_vision,
-        )
-    except ValueError:
-        if gpu_override and not stack_preset and not stack_models and agent_counts is None and model_allocations is None:
+        try:
             gpu_profile = read_gpu_routing_profile(
                 repo_dir=project_root,
-                num_models=1,
-                peak_stage_models=1,
                 gpu_override=gpu_override,
-                session_slug=effective_slug,
-            )
-        else:
-            raise
-    resolved_gpu_tier = str(
-        gpu_override
-        or (gpu_profile or {}).get("gpu_type")
-        or (gpu_profile or {}).get("colab_gpu_type")
-        or "T4"
-    ).strip()
-
-    t_local0 = time.perf_counter()
-    nb_bytes = _build_headless_drive_notebook_bytes(
-        gpu_profile=gpu_profile,
-        repo_dir=project_root,
-        notebook_path=SERVE_NOTEBOOK_PATH,
-        session_slug=effective_slug,
-        model_alias=effective_model,
-        bearer_token=eff_token,
-        gpu_override=gpu_override,
-        stack_preset=stack_preset,
-        stack_models=stack_models,
-        agent_counts=agent_counts,
-        model_allocations=model_allocations,
-        enable_vision=enable_vision,
-        engine_preference=norm_engine,
-        gguf_repo_id=gguf_repo_id,
-        gguf_file=gguf_file,
-        max_model_len=eff_max_len,
-        include_local_secrets=True,
-    )
-    local_nb_path = _write_ephemeral_local_notebook(
-        gpu_profile=gpu_profile,
-        repo_dir=project_root,
-        session_slug=effective_slug,
-        model_alias=effective_model,
-        bearer_token=eff_token,
-        gpu_override=gpu_override,
-        stack_preset=stack_preset,
-        stack_models=stack_models,
-        agent_counts=agent_counts,
-        model_allocations=model_allocations,
-        enable_vision=enable_vision,
-        engine_preference=norm_engine,
-        gguf_repo_id=gguf_repo_id,
-        gguf_file=gguf_file,
-        max_model_len=eff_max_len,
-        prebuilt_notebook_bytes=nb_bytes,
-    )
-    local_write_ms = round((time.perf_counter() - t_local0) * 1000.0, 2)
-    if local_nb_path is None:
-        raise FileNotFoundError(
-            f"Colab serving notebook template missing at {SERVE_NOTEBOOK_PATH}; cannot prepare manual notebook."
-        )
-
-    colab_url: Optional[str] = None
-    drive_error: Optional[str] = None
-    drive_sync_ms = 0.0
-    if attempt_drive_sync:
-        t_drv0 = time.perf_counter()
-        try:
-            colab_url = sync_serve_notebook_to_google_drive(
-                gpu_profile=gpu_profile,
-                repo_dir=project_root,
                 session_slug=effective_slug,
                 model_alias=effective_model,
-                bearer_token=eff_token,
-                gpu_override=gpu_override,
                 stack_preset=stack_preset,
-                stack_models=stack_models,
+                stack_models=list(stack_models) if stack_models else None,
                 agent_counts=agent_counts,
                 model_allocations=model_allocations,
-                enable_vision=enable_vision,
-                raise_on_error=False,
                 engine_preference=norm_engine,
-                gguf_repo_id=gguf_repo_id,
-                gguf_file=gguf_file,
-                max_model_len=eff_max_len,
-                timeout_budget_sec=float(drive_timeout_budget_sec),
-                prebuilt_notebook_bytes=nb_bytes,
+                enable_vision=enable_vision,
             )
-            if not colab_url:
-                drive_error = get_last_drive_sync_error() or "Google Drive OAuth credentials unavailable"
-        except Exception as exc:
-            colab_url = None
-            drive_error = f"{type(exc).__name__}: {exc}"
-        drive_sync_ms = round((time.perf_counter() - t_drv0) * 1000.0, 2)
+        except ValueError:
+            if gpu_override and not stack_preset and not stack_models and agent_counts is None and model_allocations is None:
+                gpu_profile = read_gpu_routing_profile(
+                    repo_dir=project_root,
+                    num_models=1,
+                    peak_stage_models=1,
+                    gpu_override=gpu_override,
+                    session_slug=effective_slug,
+                )
+            else:
+                raise
+        resolved_gpu_tier = str(
+            gpu_override
+            or (gpu_profile or {}).get("gpu_type")
+            or (gpu_profile or {}).get("colab_gpu_type")
+            or "T4"
+        ).strip()
+
+        t_local0 = time.perf_counter()
+        nb_bytes = _build_headless_drive_notebook_bytes(
+            gpu_profile=gpu_profile,
+            repo_dir=project_root,
+            notebook_path=SERVE_NOTEBOOK_PATH,
+            session_slug=effective_slug,
+            model_alias=effective_model,
+            bearer_token=eff_token,
+            gpu_override=gpu_override,
+            stack_preset=stack_preset,
+            stack_models=stack_models,
+            agent_counts=agent_counts,
+            model_allocations=model_allocations,
+            enable_vision=enable_vision,
+            engine_preference=norm_engine,
+            gguf_repo_id=gguf_repo_id,
+            gguf_file=gguf_file,
+            max_model_len=eff_max_len,
+            include_local_secrets=True,
+        )
+        local_nb_path = _write_ephemeral_local_notebook(
+            gpu_profile=gpu_profile,
+            repo_dir=project_root,
+            session_slug=effective_slug,
+            model_alias=effective_model,
+            bearer_token=eff_token,
+            gpu_override=gpu_override,
+            stack_preset=stack_preset,
+            stack_models=stack_models,
+            agent_counts=agent_counts,
+            model_allocations=model_allocations,
+            enable_vision=enable_vision,
+            engine_preference=norm_engine,
+            gguf_repo_id=gguf_repo_id,
+            gguf_file=gguf_file,
+            max_model_len=eff_max_len,
+            prebuilt_notebook_bytes=nb_bytes,
+        )
+        local_write_ms = round((time.perf_counter() - t_local0) * 1000.0, 2)
+        if local_nb_path is None:
+            raise FileNotFoundError(
+                f"Colab serving notebook template missing at {SERVE_NOTEBOOK_PATH}; cannot prepare manual notebook."
+            )
+
+        colab_url: Optional[str] = None
+        drive_error: Optional[str] = None
+        drive_sync_ms = 0.0
+        if attempt_drive_sync:
+            t_drv0 = time.perf_counter()
+            try:
+                colab_url = sync_serve_notebook_to_google_drive(
+                    gpu_profile=gpu_profile,
+                    repo_dir=project_root,
+                    session_slug=effective_slug,
+                    model_alias=effective_model,
+                    bearer_token=eff_token,
+                    gpu_override=gpu_override,
+                    stack_preset=stack_preset,
+                    stack_models=stack_models,
+                    agent_counts=agent_counts,
+                    model_allocations=model_allocations,
+                    enable_vision=enable_vision,
+                    raise_on_error=False,
+                    engine_preference=norm_engine,
+                    gguf_repo_id=gguf_repo_id,
+                    gguf_file=gguf_file,
+                    max_model_len=eff_max_len,
+                    timeout_budget_sec=float(drive_timeout_budget_sec),
+                    prebuilt_notebook_bytes=nb_bytes,
+                )
+                if not colab_url:
+                    drive_error = get_last_drive_sync_error() or "Google Drive OAuth credentials unavailable"
+            except Exception as exc:
+                colab_url = None
+                drive_error = f"{type(exc).__name__}: {exc}"
+            drive_sync_ms = round((time.perf_counter() - t_drv0) * 1000.0, 2)
+    except Exception:
+        release_colab_gpu_lock(
+            gpu_lock_sid,
+            pre_boot_abort=True,
+            reason="prepare_manual_colab_notebook_failed",
+            env=env,
+        )
+        raise
 
     gcs_bucket, _gcs_project = _resolve_configured_gcs_bucket_and_project(project_root)
     return {
         "ok": True,
+        "gpu_lock_session_id": gpu_lock_sid,
         "session_slug": effective_slug,
         "model_alias": effective_model,
         "gpu_tier": resolved_gpu_tier,
@@ -6367,6 +6523,10 @@ def run_headless_colab_session(
     gguf_repo_id: Optional[str] = None,
     gguf_file: Optional[str] = None,
     max_model_len: Optional[int] = None,
+    gpu_lock_session_id: Optional[str] = None,
+    gcs: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+    health_probe_fn: Optional[Callable[..., Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Executes `colab_url` in an isolated headless background browser (`headless_<slug>`),
@@ -6434,6 +6594,24 @@ def run_headless_colab_session(
             model_alias=model_alias,
             bearer_token=effective_bearer,
         )
+
+    adopt_sid = str(gpu_lock_session_id or os.environ.get("PLATODOOM_GPU_LOCK_SESSION_ID") or "").strip() or None
+    try:
+        gpu_lock_res = _acquire_vllm_gpu_lock(
+            launch_mode="autorun",
+            effective_slug=effective_slug,
+            model_alias=model_alias,
+            repo_dir=project_root,
+            gcs=gcs,
+            env=env,
+            adopt_session_id=adopt_sid,
+            health_probe_fn=health_probe_fn,
+        )
+    except Exception:
+        release_directory_lock(lock_fd)
+        raise
+    gpu_lock_sid: str = str(gpu_lock_res["session_id"])
+    gpu_lock_released: bool = False
 
     started_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     write_directory_daemon_pid_record(
@@ -7006,6 +7184,21 @@ def run_headless_colab_session(
 
         # Phase B: Continuous Keep-Alive Heartbeat & Automatic Cell 5 Tunnel Recovery Loop (FR-1.1, FR-1.2, FR-1.3)
         should_hold_tab = bool(keep_alive or keep_alive_after_online_sec > 0)
+        if registered_rec and str(registered_rec.get("endpoint_url") or "").strip():
+            _reg_ep_url = str(registered_rec["endpoint_url"]).strip()
+            try:
+                register_vllm_endpoint_presence(
+                    _reg_ep_url,
+                    session_slug=effective_slug,
+                    model_alias=str(model_alias or registered_rec.get("active_model") or UNIFIED_MODEL_ALIAS),
+                    gpu_tier=str((effective_gpu_profile or {}).get("gpu_type") or registered_rec.get("gpu_type") or "") or None,
+                    launch_mode="background" if should_hold_tab else "oneshot",
+                    daemon_pid=os.getpid() if should_hold_tab else None,
+                    workspace_dir=project_root,
+                    env=env,
+                )
+            except Exception:
+                pass
         if registered_rec and should_hold_tab and not stop_requested["flag"]:
             ep_url = str(registered_rec.get("endpoint_url", ""))
             write_directory_daemon_pid_record(
@@ -7124,6 +7317,11 @@ def run_headless_colab_session(
                             last_activity_ts = time.time()
                     except Exception:
                         pass
+
+                try:
+                    heartbeat_colab_gpu_lock(gpu_lock_sid, remote_state_ref=ep_url, env=env)
+                except Exception:
+                    pass
 
                 try:
                     ping_state = driver.execute_script(COLAB_KEEPALIVE_PING_JS) or {}
@@ -7362,6 +7560,32 @@ def run_headless_colab_session(
                 colab_notebook_url=colab_url,
                 session_slug=session_slug,
             )
+            try:
+                release_colab_gpu_lock(
+                    gpu_lock_sid,
+                    terminal_verified=bool(remote_ok),
+                    reason=unassign_reason,
+                    gcs=_build_optional_gcs_store_for_4plane_lock(repo_dir=project_root, gcs=gcs, env=env),
+                    env=env,
+                )
+                gpu_lock_released = True
+            except Exception:
+                pass
+        elif registered_rec and not should_hold_tab and not gpu_lock_released:
+            # One-shot headless boot returns without keeping a local keepalive daemon alive.
+            # Live endpoint tracking is now authoritatively owned by Plane 3 (`leases/` + live `/health`),
+            # so release the transient boot lock from Plane 4 to prevent permanent same-PID self-deadlock
+            # once the remote vLLM server eventually shuts down.
+            try:
+                release_colab_gpu_lock(
+                    gpu_lock_sid,
+                    terminal_verified=True,
+                    reason="oneshot_boot_handed_off_to_plane3",
+                    env=env,
+                )
+                gpu_lock_released = True
+            except Exception:
+                pass
 
         return registered_rec
     finally:
@@ -7402,6 +7626,16 @@ def run_headless_colab_session(
             try:
                 Path(local_notebook_path).unlink(missing_ok=True)
             except OSError:
+                pass
+        if not gpu_lock_released and registered_rec is None:
+            try:
+                release_colab_gpu_lock(
+                    gpu_lock_sid,
+                    pre_boot_abort=True,
+                    reason="headless_pre_boot_abort",
+                    env=env,
+                )
+            except Exception:
                 pass
         release_directory_lock(lock_fd, lock_path=_fin_lock_path)
 
@@ -9586,27 +9820,17 @@ def ensure_colab_serving_endpoint(
     should_headless = headless_launch or open_browser or wait_for_tunnel_sec > 0
     if should_headless and os.environ.get("SANDCASTLE_DISABLE_BROWSER") != "1":
         if run_headless_colab_session is not _DEFAULT_RUN_HEADLESS_COLAB_SESSION or os.environ.get("SANDCASTLE_IN_PROCESS_HEADLESS") == "1":
-            colab_url = sync_serve_notebook_to_google_drive(
-                gpu_profile,
-                repo_dir=project_root,
-                session_slug=session_slug,
+            inproc_gpu_lock_res = _acquire_vllm_gpu_lock(
+                launch_mode="autorun",
+                effective_slug=effective_slug,
                 model_alias=model_alias,
-                bearer_token=effective_bearer,
-                gpu_override=effective_gpu_override,
-                stack_preset=eff_stack_preset,
-                stack_models=resolved_all_specs or resolved_stack_specs,
-                agent_counts=resolved_ag_counts,
-                model_allocations=model_allocations,
-                enable_vision=enable_vision,
-                engine_preference=engine_preference,
-                gguf_repo_id=gguf_repo_id,
-                gguf_file=gguf_file,
-                max_model_len=max_model_len,
+                repo_dir=project_root,
             )
-            local_nb_fallback: Optional[Path] = None
-            if not colab_url and _has_colab_auth_mock_profile():
-                local_nb_fallback = _write_ephemeral_local_notebook(
-                    gpu_profile=gpu_profile,
+            inproc_gpu_sid = str(inproc_gpu_lock_res["session_id"])
+            headless_rec: Optional[Dict[str, Any]] = None
+            try:
+                colab_url = sync_serve_notebook_to_google_drive(
+                    gpu_profile,
                     repo_dir=project_root,
                     session_slug=session_slug,
                     model_alias=model_alias,
@@ -9622,31 +9846,70 @@ def ensure_colab_serving_endpoint(
                     gguf_file=gguf_file,
                     max_model_len=max_model_len,
                 )
-            if colab_url or local_nb_fallback is not None:
-                headless_kwargs: Dict[str, Any] = {
-                    "colab_url": colab_url or "",
-                    "gpu_profile": gpu_profile,
-                    "repo_dir": project_root,
-                    "include_global": include_global,
-                    "keep_alive": False,
-                    "verify_inference": verify_inference,
-                    "session_slug": session_slug,
-                    "model_alias": model_alias,
-                    "bearer_token": effective_bearer,
-                }
-                if local_nb_fallback is not None and not colab_url:
-                    headless_kwargs["local_notebook_path"] = local_nb_fallback
-                headless_rec = run_headless_colab_session(**headless_kwargs)
-                if headless_rec and headless_rec.get("endpoint_url"):
-                    headless_rec = _register_owner_lease_for_record(headless_rec)
-                    enriched_headless = {
-                        **(gpu_profile or {}),
-                        **headless_rec,
-                        "active_model": headless_rec.get("active_model") or headless_rec.get("model") or target_model,
-                        **({"bearer_token": headless_rec.get("bearer_token") or effective_bearer} if (headless_rec.get("bearer_token") or effective_bearer) else {}),
+                local_nb_fallback: Optional[Path] = None
+                if not colab_url and _has_colab_auth_mock_profile():
+                    local_nb_fallback = _write_ephemeral_local_notebook(
+                        gpu_profile=gpu_profile,
+                        repo_dir=project_root,
+                        session_slug=session_slug,
+                        model_alias=model_alias,
+                        bearer_token=effective_bearer,
+                        gpu_override=effective_gpu_override,
+                        stack_preset=eff_stack_preset,
+                        stack_models=resolved_all_specs or resolved_stack_specs,
+                        agent_counts=resolved_ag_counts,
+                        model_allocations=model_allocations,
+                        enable_vision=enable_vision,
+                        engine_preference=engine_preference,
+                        gguf_repo_id=gguf_repo_id,
+                        gguf_file=gguf_file,
+                        max_model_len=max_model_len,
+                    )
+                if colab_url or local_nb_fallback is not None:
+                    headless_kwargs: Dict[str, Any] = {
+                        "colab_url": colab_url or "",
+                        "gpu_profile": gpu_profile,
+                        "repo_dir": project_root,
+                        "include_global": include_global,
+                        "keep_alive": False,
+                        "verify_inference": verify_inference,
+                        "session_slug": session_slug,
+                        "model_alias": model_alias,
+                        "bearer_token": effective_bearer,
                     }
-                    _maybe_sync_standby_small_endpoint(enriched_headless, project_root=project_root, force_sync=sync_standby)
-                    return headless_rec
+                    if local_nb_fallback is not None and not colab_url:
+                        headless_kwargs["local_notebook_path"] = local_nb_fallback
+                    try:
+                        h_params = inspect.signature(run_headless_colab_session).parameters
+                        if "gpu_lock_session_id" in h_params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in h_params.values()
+                        ):
+                            headless_kwargs["gpu_lock_session_id"] = inproc_gpu_sid
+                    except (TypeError, ValueError):
+                        pass
+                    headless_rec = run_headless_colab_session(**headless_kwargs)
+            except Exception:
+                release_colab_gpu_lock(
+                    inproc_gpu_sid,
+                    pre_boot_abort=True,
+                    reason="ensure_colab_inproc_headless_failed",
+                )
+                raise
+            if headless_rec and headless_rec.get("endpoint_url"):
+                headless_rec = _register_owner_lease_for_record(headless_rec)
+                enriched_headless = {
+                    **(gpu_profile or {}),
+                    **headless_rec,
+                    "active_model": headless_rec.get("active_model") or headless_rec.get("model") or target_model,
+                    **({"bearer_token": headless_rec.get("bearer_token") or effective_bearer} if (headless_rec.get("bearer_token") or effective_bearer) else {}),
+                }
+                _maybe_sync_standby_small_endpoint(enriched_headless, project_root=project_root, force_sync=sync_standby)
+                return headless_rec
+            release_colab_gpu_lock(
+                inproc_gpu_sid,
+                pre_boot_abort=True,
+                reason="ensure_colab_inproc_no_endpoint",
+            )
         else:
             spawned_pid = spawn_directory_keepalive_daemon(
                 repo_dir=project_root,
@@ -9808,25 +10071,41 @@ def main() -> int:
             return 0
 
         if args.sync_notebook:
-            colab_url = sync_serve_notebook_to_google_drive(
-                gpu_profile,
-                repo_dir=project_root,
-                session_slug=session_slug,
+            sync_slug = str(session_slug or dir_slug)
+            sync_lock_res = _acquire_vllm_gpu_lock(
+                launch_mode="open_tab",
+                effective_slug=sync_slug,
                 model_alias=args.model_alias or (cli_expected_model if isinstance(cli_expected_model, str) else None),
-                bearer_token=cli_token,
-                gpu_override=args.gpu_override,
-                stack_preset=args.stack_preset,
-                stack_models=gpu_profile.get("stack_models") if isinstance(gpu_profile.get("stack_models"), list) else None,
-                agent_counts=parsed_agent_counts or (gpu_profile.get("agent_counts") if isinstance(gpu_profile.get("agent_counts"), dict) else None),
-                model_allocations=parsed_models_agents,
-                enable_vision=args.enable_vision,
-                engine_preference=args.engine_preference,
-                gguf_repo_id=args.gguf_repo_id,
-                gguf_file=args.gguf_file,
-                max_model_len=args.max_model_len,
-                raise_on_error=True,
+                repo_dir=project_root,
             )
-            print(json.dumps({"ok": True, "colab_url": colab_url, "enable_vision": args.enable_vision, "engine_preference": args.engine_preference, "gpu_routing": gpu_profile}))
+            sync_lock_sid = str(sync_lock_res["session_id"])
+            try:
+                colab_url = sync_serve_notebook_to_google_drive(
+                    gpu_profile,
+                    repo_dir=project_root,
+                    session_slug=session_slug,
+                    model_alias=args.model_alias or (cli_expected_model if isinstance(cli_expected_model, str) else None),
+                    bearer_token=cli_token,
+                    gpu_override=args.gpu_override,
+                    stack_preset=args.stack_preset,
+                    stack_models=gpu_profile.get("stack_models") if isinstance(gpu_profile.get("stack_models"), list) else None,
+                    agent_counts=parsed_agent_counts or (gpu_profile.get("agent_counts") if isinstance(gpu_profile.get("agent_counts"), dict) else None),
+                    model_allocations=parsed_models_agents,
+                    enable_vision=args.enable_vision,
+                    engine_preference=args.engine_preference,
+                    gguf_repo_id=args.gguf_repo_id,
+                    gguf_file=args.gguf_file,
+                    max_model_len=args.max_model_len,
+                    raise_on_error=True,
+                )
+            except Exception:
+                release_colab_gpu_lock(
+                    sync_lock_sid,
+                    pre_boot_abort=True,
+                    reason="cli_sync_notebook_failed",
+                )
+                raise
+            print(json.dumps({"ok": True, "gpu_lock_session_id": sync_lock_sid, "colab_url": colab_url, "enable_vision": args.enable_vision, "engine_preference": args.engine_preference, "gpu_routing": gpu_profile}))
             return 0
 
         if args.switch_model:
@@ -9976,27 +10255,19 @@ def main() -> int:
         if args.keepalive_daemon:
             if not cli_token:
                 cli_token = f"sk-plato-{secrets.token_hex(32)}"
-            colab_url = sync_serve_notebook_to_google_drive(
-                gpu_profile,
-                repo_dir=project_root,
-                session_slug=session_slug,
+            daemon_slug = str(session_slug or dir_slug)
+            daemon_adopt_sid = str(os.environ.get("PLATODOOM_GPU_LOCK_SESSION_ID") or "").strip() or None
+            daemon_lock_res = _acquire_vllm_gpu_lock(
+                launch_mode="autorun",
+                effective_slug=daemon_slug,
                 model_alias=args.model_alias,
-                bearer_token=cli_token,
-                gpu_override=args.gpu_override,
-                stack_preset=args.stack_preset,
-                stack_models=gpu_profile.get("stack_models") if isinstance(gpu_profile.get("stack_models"), list) else None,
-                agent_counts=parsed_agent_counts or (gpu_profile.get("agent_counts") if isinstance(gpu_profile.get("agent_counts"), dict) else None),
-                model_allocations=parsed_models_agents,
-                enable_vision=args.enable_vision,
-                engine_preference=args.engine_preference,
-                gguf_repo_id=args.gguf_repo_id,
-                gguf_file=args.gguf_file,
-                max_model_len=args.max_model_len,
+                repo_dir=project_root,
+                adopt_session_id=daemon_adopt_sid,
             )
-            local_nb_path: Optional[Path] = None
-            if not colab_url and _has_colab_auth_mock_profile():
-                local_nb_path = _write_ephemeral_local_notebook(
-                    gpu_profile=gpu_profile,
+            daemon_lock_sid = str(daemon_lock_res["session_id"])
+            try:
+                colab_url = sync_serve_notebook_to_google_drive(
+                    gpu_profile,
                     repo_dir=project_root,
                     session_slug=session_slug,
                     model_alias=args.model_alias,
@@ -10012,7 +10283,38 @@ def main() -> int:
                     gguf_file=args.gguf_file,
                     max_model_len=args.max_model_len,
                 )
+                local_nb_path: Optional[Path] = None
+                if not colab_url and _has_colab_auth_mock_profile():
+                    local_nb_path = _write_ephemeral_local_notebook(
+                        gpu_profile=gpu_profile,
+                        repo_dir=project_root,
+                        session_slug=session_slug,
+                        model_alias=args.model_alias,
+                        bearer_token=cli_token,
+                        gpu_override=args.gpu_override,
+                        stack_preset=args.stack_preset,
+                        stack_models=gpu_profile.get("stack_models") if isinstance(gpu_profile.get("stack_models"), list) else None,
+                        agent_counts=parsed_agent_counts or (gpu_profile.get("agent_counts") if isinstance(gpu_profile.get("agent_counts"), dict) else None),
+                        model_allocations=parsed_models_agents,
+                        enable_vision=args.enable_vision,
+                        engine_preference=args.engine_preference,
+                        gguf_repo_id=args.gguf_repo_id,
+                        gguf_file=args.gguf_file,
+                        max_model_len=args.max_model_len,
+                    )
+            except Exception:
+                release_colab_gpu_lock(
+                    daemon_lock_sid,
+                    pre_boot_abort=True,
+                    reason="cli_keepalive_daemon_sync_failed",
+                )
+                raise
             if not colab_url and local_nb_path is None:
+                release_colab_gpu_lock(
+                    daemon_lock_sid,
+                    pre_boot_abort=True,
+                    reason="cli_keepalive_daemon_auth_missing",
+                )
                 reason = (
                     "Google Colab authentication is not configured yet. "
                     "Run 'platodoom auth' (or '/auth' inside platodoom) to sign into Google Colab in your browser."
@@ -10058,6 +10360,7 @@ def main() -> int:
                 gguf_repo_id=args.gguf_repo_id,
                 gguf_file=args.gguf_file,
                 max_model_len=args.max_model_len,
+                gpu_lock_session_id=daemon_lock_sid,
             )
             print(json.dumps({"ok": bool(rec), "endpoint": rec, "gpu_routing": gpu_profile}))
             return 0 if rec else 1
@@ -10088,6 +10391,19 @@ def main() -> int:
         )
         print(json.dumps({"ok": True, "endpoint": rec, "gpu_routing": gpu_profile}))
         return 0
+    except ColabGPUBusyError as busy_exc:
+        print(
+            json.dumps({
+                "ok": False,
+                "error": str(busy_exc),
+                "error_code": "COLAB_GPU_BUSY",
+                "blocking_plane": busy_exc.blocking_plane,
+                "holder": busy_exc.holder,
+                "remediation": busy_exc.remediation,
+            }),
+            file=sys.stderr,
+        )
+        return 4
     except ColabColdBootError as cbe:
         print(
             json.dumps({

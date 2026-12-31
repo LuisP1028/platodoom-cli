@@ -1,29 +1,26 @@
 """
 SSH Server Mac Cron Orchestrator & CLI Engine for PLATODOOM // FILMS Batch Rendering.
 
-Implements the deterministic 4-stage off-GPU control plane (`functional_specification_004.md` §3.2):
+Implements the deterministic 3-stage off-GPU control plane (FS-050 §3.6.3, §3.7.1, B-08, EC-19):
   1. Overlap Guard: Non-blocking POSIX `fcntl.flock` mutual exclusion so overlapping cron ticks
-     never spawn duplicate Colab sessions for the same queue.
-  2. Gemini Prompt Compile Sweep: Compiles stranded `PENDING_COMPILE` website submissions into
-     validated `QUEUED` manifests on the SSH Server Mac (zero `agy` CLI, zero `craft-lookup`).
-     Fatal Gemini auth/billing errors (`401`/`402`/`403`) fail fast without blocking already-`QUEUED`
-     jobs from rendering on Google Colab Pro+.
-  3. Smart Conditional Queue Pre-Check (`<= 3 s`): Inspects `queue/episodes/` and `queue/swap/`
-     via GCS covering metadata (`0` `get_json` calls, `0` GPU units when empty).
-  4. Conditional Colab Pro+ Execution: Launches ONLY the `{FIFO Batch Notebook}`(s) with waiting
-     jobs within `colab.max_concurrent_sessions` (concurrently with isolated browser profiles
-     when `>= 2`, sequentially when `1`), records `0o600` run receipts, and guarantees clean
-     WebDriver teardown.
+     never spawn duplicate Colab sessions.
+  2. Smart Conditional Queue Pre-Check (`<= 3 s`): Inspects `queue/episodes/`, `queue/swap/`,
+     and `platodoomsocial/queue/` via GCS covering metadata (`0` `get_json` calls, `0` GPU units
+     when empty, `0` website compile sweeps — `platodoom/web_api.py` is the sole website compile
+     owner and `batch_orchestrator.py` requires zero LLM credentials).
+  3. 4-Plane 1-GPU Exclusivity Lock & Strictly Sequential FIFO Colab Execution: Enforces
+     `colab.max_concurrent_sessions = 1` across all 4 planes (`platodoom/leases.py`), drains
+     waiting `{FIFO Batch Notebook}` queues strictly sequentially FIFO with bounded `30–60 s`
+     cooldowns + post-cooldown 4-Plane Lock re-verification + `3`-strike circuit breaker, records
+     `0o600` run receipts, and guarantees clean WebDriver teardown.
 """
 
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import errno
 import fcntl
-import inspect
 import json
 import os
 from pathlib import Path
@@ -54,13 +51,11 @@ DEFAULT_BATCH_ORCHESTRATOR_SETTINGS: Dict[str, Any] = {
     "max_transient_retries": 2,
     "session_soft_limit_sec": 36000,
     "nvme_min_free_gb": 15.0,
-    "compile_timeout_sec": 45.0,
-    "gemini_compiler_model": "gemini-2.5-flash",
     "archive_completed_after_hours": 48.0,
     "cron_headless": True,
     "cron_lock_path": "~/.platodoom/locks/batch_orchestrator.lock",
     "cron_log_dir": "~/.platodoom/logs/batch_runs",
-    "max_concurrent_sessions": 3,
+    "max_concurrent_sessions": 1,
     "keepalive_interval_sec": 20.0,
     "auto_continue_cooldown_sec": DEFAULT_AUTOCONTINUE_COOLDOWN_SEC,
     "auto_continue_max_zero_progress_sessions": DEFAULT_AUTOCONTINUE_MAX_ZERO_PROGRESS,
@@ -162,20 +157,6 @@ def resolve_batch_orchestrator_config(
             15.0,
             minimum=1.0,
         ),
-        "compile_timeout_sec": min(
-            45.0,
-            _float_val(
-                "PLATODOOM_BATCH_COMPILE_TIMEOUT_SEC",
-                batch_cfg.get("compile_timeout_sec", 45.0),
-                45.0,
-                minimum=1.0,
-            ),
-        ),
-        "gemini_compiler_model": str(
-            eff_env.get("PLATODOOM_GEMINI_COMPILER_MODEL")
-            or batch_cfg.get("gemini_compiler_model")
-            or "gemini-2.5-flash"
-        ).strip(),
         "archive_completed_after_hours": _float_val(
             "PLATODOOM_BATCH_ARCHIVE_HOURS",
             batch_cfg.get("archive_completed_after_hours", 48.0),
@@ -186,12 +167,7 @@ def resolve_batch_orchestrator_config(
         "cron_lock_path": str(lock_path),
         "cron_log_dir": str(log_dir),
         "cron_sessions_path": str(sessions_path),
-        "max_concurrent_sessions": _int_val(
-            "PLATODOOM_COLAB_MAX_SESSIONS",
-            colab_cfg.get("max_concurrent_sessions", 3),
-            3,
-            minimum=1,
-        ),
+        "max_concurrent_sessions": 1,
         "keepalive_interval_sec": _float_val(
             "PLATODOOM_COLAB_KEEPALIVE_SEC",
             colab_cfg.get("keepalive_interval_sec", 20.0),
@@ -597,17 +573,20 @@ def run_batch_orchestrator_tick(
     cooldown_sec: Optional[float] = None,
     max_zero_progress_sessions: Optional[int] = None,
     sleep_fn: Optional[Callable[[float], None]] = None,
+    health_probe_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Executes a deterministic SSH Server Mac batch orchestrator tick:
-      Step 1: Non-blocking `fcntl.flock` overlap guard.
-      Step 2: Gemini API `PENDING_COMPILE -> QUEUED` sweep (isolated so 401/402/403 never stalls `QUEUED` GPU jobs).
-      Step 3: `<= 3 s` GCS covering-metadata demand pre-check (`0` browser/GPU launches when empty).
-      Step 4: Conditional Colab Pro+ execution within `colab.max_concurrent_sessions`, or
-              continuous multi-session Auto-Continue draining (`auto_continue=True`) with bounded
-              `30–60 s` cooldown, shared GCS progress-delta tracking, dead-worker lease reclamation,
-              and `3`-strike `BATCH_AUTOCONTINUE_CIRCUIT_OPEN` circuit breaker.
+    Executes a deterministic SSH Server Mac batch orchestrator tick (FS-050 §3.6.3, §3.7.1):
+      - Retired `compile_only=True`: fails fast (`SINGLE_OWNER_WEB_COMPILE`, exit 2) — website
+        prompt compilation is owned exclusively by `platodoom/web_api.py`.
+      - Step 1: Non-blocking `fcntl.flock` overlap guard (`SKIPPED_OVERLAP`).
+      - Step 2: `<= 3 s` GCS covering-metadata demand pre-check (`0` browser/GPU launches when empty).
+      - Step 3: Cross-Process 4-Plane 1-GPU Exclusivity Lock (`COLAB_GPU_BUSY`, exit 4) +
+                strictly sequential FIFO Colab execution (`max_concurrent_sessions = 1`),
+                with bounded `30–60 s` cooldowns, release/re-acquire across cooldowns, and
+                the `3`-strike `BATCH_AUTOCONTINUE_CIRCUIT_OPEN` circuit breaker.
     """
+    _ = (compile_sweep_fn, max_concurrent_sessions_override)
     t0 = time.perf_counter()
     started_at = _utc_now_iso()
     orch_run_id = f"orch_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{secrets.token_hex(4)}"
@@ -647,6 +626,38 @@ def run_batch_orchestrator_tick(
     log_dir = Path(settings["cron_log_dir"])
     sessions_path = Path(settings["cron_sessions_path"])
 
+    # Retired `compile_only=True` Guard: Single-Owner Website Compilation (`platodoom/web_api.py` only)
+    if compile_only:
+        retired_receipt: Dict[str, Any] = {
+            "ok": False,
+            "orchestrator_run_id": orch_run_id,
+            "status": "RETIRED_COMPILE_SWEEP",
+            "error_code": "SINGLE_OWNER_WEB_COMPILE",
+            "noop": False,
+            "exit_code": 2,
+            "queue_filter": qfilter,
+            "compile_only": True,
+            "dry_run": bool(dry_run),
+            "headless": eff_headless,
+            "lock_path": str(lock_path),
+            "compile_sweep": None,
+            "compile_error": None,
+            "demand": None,
+            "launched_queues": [],
+            "colab_sessions_launched": 0,
+            "workers": {},
+            "archived_count": 0,
+            "started_at": started_at,
+            "finished_at": _utc_now_iso(),
+            "elapsed_sec": round(time.perf_counter() - t0, 4),
+            "message": (
+                "Website prompt compilation is owned exclusively by platodoom/web_api.py "
+                "(batch_orchestrator.py runs zero compile sweeps)."
+            ),
+        }
+        retired_receipt["receipt_path"] = _persist_run_receipt(log_dir, retired_receipt)
+        return retired_receipt
+
     # Step 1: Overlap Guard (< 5 ms)
     lock_fd = acquire_orchestrator_lock(lock_path)
     if lock_fd is None:
@@ -658,7 +669,7 @@ def run_batch_orchestrator_tick(
             "noop": True,
             "exit_code": 0,
             "queue_filter": qfilter,
-            "compile_only": bool(compile_only),
+            "compile_only": False,
             "dry_run": bool(dry_run),
             "headless": eff_headless,
             "lock_path": str(lock_path),
@@ -684,93 +695,7 @@ def run_batch_orchestrator_tick(
         gcs = ch_store._gcs()
         gcs.require_bucket()
 
-        # Step 2: Gemini Prompt Compile Sweep (`PENDING_COMPILE -> QUEUED`)
-        compile_sweep: Optional[Dict[str, Any]] = None
-        compile_error: Optional[Dict[str, Any]] = None
-
-        def _run_compile_sweep_once() -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-            try:
-                if compile_sweep_fn is not None:
-                    sig_params = inspect.signature(compile_sweep_fn).parameters
-                    sw_kwargs: Dict[str, Any] = {
-                        "lock_dir": lock_path.parent,
-                        "timeout_per_job_sec": float(settings["compile_timeout_sec"]),
-                        "config": eff_cfg,
-                        "env": eff_env,
-                    }
-                    if "queue_scope" in sig_params:
-                        sw_kwargs["queue_scope"] = queue_scope
-                    res_sw = dict(compile_sweep_fn(ch_store, **sw_kwargs))
-                else:
-                    from platodoom.gemini_compiler import sweep_pending_compile_jobs
-
-                    res_sw = dict(
-                        sweep_pending_compile_jobs(
-                            ch_store,
-                            lock_dir=lock_path.parent,
-                            timeout_per_job_sec=float(settings["compile_timeout_sec"]),
-                            config=eff_cfg,
-                            env=eff_env,
-                            queue_scope=queue_scope,
-                        )
-                    )
-                err_sw = (
-                    dict(res_sw["fatal_gemini_error"])
-                    if isinstance(res_sw.get("fatal_gemini_error"), Mapping)
-                    else None
-                )
-                return res_sw, err_sw
-            except Exception as exc:
-                err_code = getattr(exc, "code", None) or getattr(exc, "error_code", None) or type(exc).__name__
-                status_code = getattr(exc, "status_code", None)
-                err_sw = {
-                    "code": str(err_code),
-                    "status_code": status_code,
-                    "message": str(exc),
-                }
-                res_sw = {
-                    "ok": False,
-                    "compiled_count": 0,
-                    "failed_count": 0,
-                    "fatal_gemini_error": err_sw,
-                }
-                return res_sw, err_sw
-
-        compile_sweep, compile_error = _run_compile_sweep_once()
-
-        if compile_only:
-            ok_compile = compile_error is None and bool((compile_sweep or {}).get("ok", True))
-            comp_receipt: Dict[str, Any] = {
-                "ok": ok_compile,
-                "orchestrator_run_id": orch_run_id,
-                "status": "COMPILE_ONLY_COMPLETED" if ok_compile else "COMPILE_SWEEP_ERROR",
-                "noop": False,
-                "exit_code": 0 if ok_compile else 2,
-                "queue_filter": qfilter,
-                "compile_only": True,
-                "dry_run": bool(dry_run),
-                "headless": eff_headless,
-                "lock_path": str(lock_path),
-                "compile_sweep": compile_sweep,
-                "compile_error": compile_error,
-                "demand": None,
-                "launched_queues": [],
-                "colab_sessions_launched": 0,
-                "workers": {},
-                "archived_count": 0,
-                "started_at": started_at,
-                "finished_at": _utc_now_iso(),
-                "elapsed_sec": round(time.perf_counter() - t0, 4),
-                "message": (
-                    f"Compiled {(compile_sweep or {}).get('compiled_count', 0)} website submission(s)."
-                    if ok_compile
-                    else f"Gemini compile sweep failed fast: {(compile_error or {}).get('message', 'error')}"
-                ),
-            }
-            comp_receipt["receipt_path"] = _persist_run_receipt(log_dir, comp_receipt)
-            return comp_receipt
-
-        # Step 3: Smart Conditional Queue Pre-Check (`<= 3 s`) + Server-Side Stale-Lease Reclamation
+        # Step 2: Smart Conditional Queue Pre-Check (`<= 3 s`) + Server-Side Stale-Lease Reclamation
         from platodoom.batch_queue import (
             archive_expired_terminal_jobs,
             compute_progress_delta,
@@ -780,10 +705,17 @@ def run_batch_orchestrator_tick(
             snapshot_queue_progress,
         )
         from platodoom.films_colab import (
+            CHARACTER_SWAP_BATCH_NOTEBOOK_NAME,
+            EPISODE_BATCH_NOTEBOOK_NAME,
             _preflight_autorun_environment,
             _queue_requires_turbo_preload,
             run_selenium_colab_batch_worker,
             stage_batch_colab_notebook,
+        )
+        from platodoom.leases import (
+            ColabGPUBusyError,
+            acquire_colab_gpu_lock,
+            release_colab_gpu_lock,
         )
 
         demand = inspect_queues_demand(gcs, queue_scope=queue_scope)
@@ -821,23 +753,20 @@ def run_batch_orchestrator_tick(
                 if qfilter == "all"
                 else f"Batch queue '{qfilter}' is empty — no Colab GPU launched"
             )
-            if compile_error is not None:
-                empty_msg = f"{empty_msg} (compile_error: {compile_error.get('code')}: {compile_error.get('message')})"
-
             noop_receipt: Dict[str, Any] = {
-                "ok": compile_error is None,
+                "ok": True,
                 "orchestrator_run_id": orch_run_id,
-                "status": "NOOP_EMPTY_QUEUES" if compile_error is None else "NOOP_EMPTY_QUEUES_WITH_COMPILE_ERROR",
+                "status": "NOOP_EMPTY_QUEUES",
                 "noop": True,
-                "exit_code": 0 if compile_error is None else 2,
+                "exit_code": 0,
                 "queue_filter": qfilter,
                 "queue_scope": queue_scope,
                 "compile_only": False,
                 "dry_run": bool(dry_run),
                 "headless": eff_headless,
                 "lock_path": str(lock_path),
-                "compile_sweep": compile_sweep,
-                "compile_error": compile_error,
+                "compile_sweep": None,
+                "compile_error": None,
                 "stale_reclaim": stale_reclaim_summary,
                 "demand": demand,
                 "launched_queues": [],
@@ -852,20 +781,13 @@ def run_batch_orchestrator_tick(
             noop_receipt["receipt_path"] = _persist_run_receipt(log_dir, noop_receipt)
             return noop_receipt
 
-        max_sessions = (
-            max(1, int(max_concurrent_sessions_override))
-            if max_concurrent_sessions_override is not None
-            else max(1, int(settings["max_concurrent_sessions"]))
-        )
+        # Strictly enforce 1-GPU exclusivity (`max_concurrent_sessions = 1`)
+        max_sessions = 1
         target_kinds = [qk for qk, _ in targets]
         execution_plan = (
             "auto_continue"
             if auto_continue
-            else (
-                "parallel"
-                if (len(targets) == 2 and max_sessions >= 2 and not recheck_after_exit)
-                else ("sequential" if (len(targets) == 2 or recheck_after_exit) else "single")
-            )
+            else ("sequential" if (len(targets) >= 2 or recheck_after_exit) else "single")
         )
 
         if dry_run:
@@ -884,8 +806,8 @@ def run_batch_orchestrator_tick(
                 "max_concurrent_sessions": max_sessions,
                 "preload_turbo_by_queue": preload_map,
                 "lock_path": str(lock_path),
-                "compile_sweep": compile_sweep,
-                "compile_error": compile_error,
+                "compile_sweep": None,
+                "compile_error": None,
                 "demand": demand,
                 "launched_queues": target_kinds,
                 "colab_sessions_launched": 0,
@@ -894,16 +816,121 @@ def run_batch_orchestrator_tick(
                 "started_at": started_at,
                 "finished_at": _utc_now_iso(),
                 "elapsed_sec": round(time.perf_counter() - t0, 4),
-                "message": f"Dry-run verified GPU demand for {target_kinds} (plan={execution_plan}).",
+                "message": f"Dry-run verified GPU demand for {target_kinds} (plan={execution_plan}, max_concurrent_sessions=1).",
             }
             dry_receipt["receipt_path"] = _persist_run_receipt(log_dir, dry_receipt)
             return dry_receipt
 
-        # Step 4: Conditional Colab Pro+ Execution within `colab.max_concurrent_sessions`
-        if batch_worker_fn is None:
+        # Step 3: 4-Plane 1-GPU Exclusivity Lock + Strictly Sequential FIFO Colab Execution
+        runner_fn = batch_worker_fn if batch_worker_fn is not None else run_selenium_colab_batch_worker
+        max_runtime_sec = float(settings["session_soft_limit_sec"]) + 3600.0
+        keepalive_sec = float(settings["keepalive_interval_sec"])
+
+        staged_by_kind: Dict[str, Dict[str, Any]] = {}
+        worker_results: Dict[str, Dict[str, Any]] = {}
+        rounds_history: List[Dict[str, Any]] = []
+        launched_queues_seq: List[str] = []
+        sessions_launched_total = 0
+        sessions_written = True
+        preflight_done = False
+        ac_circuit_open = False
+        ac_circuit_reason: Optional[str] = None
+        ac_supervisor_state: Optional[str] = None
+        ac_zero_progress_streak = 0
+        ac_last_failures: List[Dict[str, Any]] = []
+        ac_cumulative_eps = 0
+        ac_cumulative_clips = 0
+
+        def _notebook_name_for_queue(qk: str) -> str:
+            return EPISODE_BATCH_NOTEBOOK_NAME if qk == "episodes" else CHARACTER_SWAP_BATCH_NOTEBOOK_NAME
+
+        def _acquire_orch_gpu_lock(target_qk: str, notebook_name: str, *, suffix: str = "") -> str:
+            res_lock = acquire_colab_gpu_lock(
+                owner_entrypoint="batch_orchestrator",
+                notebook_name=notebook_name,
+                launch_mode="autorun",
+                phase="phase3_video",
+                target_id=f"{orch_run_id}_{target_qk}{suffix}",
+                remote_state_ref=f"queue/{target_qk}/",
+                gcs=gcs,
+                env=eff_env,
+                config=eff_cfg,
+                ignore_local_lock_paths=(lock_path,),
+                health_probe_fn=health_probe_fn,
+            )
+            return str(res_lock["session_id"])
+
+        def _release_orch_gpu_lock(
+            gpu_sid: Optional[str],
+            *,
+            pre_boot_abort: bool = False,
+            terminal_verified: bool = False,
+            reason: str = "",
+        ) -> None:
+            if not gpu_sid:
+                return
+            try:
+                release_colab_gpu_lock(
+                    gpu_sid,
+                    pre_boot_abort=pre_boot_abort,
+                    terminal_verified=terminal_verified,
+                    reason=reason,
+                    gcs=gcs,
+                    env=eff_env,
+                    config=eff_cfg,
+                    health_probe_fn=health_probe_fn,
+                    ignore_local_lock_paths=(lock_path,),
+                )
+            except Exception:
+                pass
+
+        def _persist_gpu_busy_receipt(exc: ColabGPUBusyError) -> Dict[str, Any]:
+            busy_receipt: Dict[str, Any] = {
+                "ok": False,
+                "orchestrator_run_id": orch_run_id,
+                "status": "COLAB_GPU_BUSY",
+                "error_code": "COLAB_GPU_BUSY",
+                "blocking_plane": exc.blocking_plane,
+                "holder": exc.holder,
+                "remediation": exc.remediation,
+                "details": exc.details,
+                "noop": False,
+                "exit_code": 4,
+                "queue_filter": qfilter,
+                "queue_scope": queue_scope,
+                "compile_only": False,
+                "dry_run": False,
+                "headless": eff_headless,
+                "execution_plan": execution_plan,
+                "max_concurrent_sessions": max_sessions,
+                "lock_path": str(lock_path),
+                "compile_sweep": None,
+                "compile_error": None,
+                "stale_reclaim": stale_reclaim_summary,
+                "demand": demand,
+                "launched_queues": list(launched_queues_seq),
+                "colab_sessions_launched": sessions_launched_total,
+                "rounds": rounds_history,
+                "workers": worker_results,
+                "archived_count": 0,
+                "started_at": started_at,
+                "finished_at": _utc_now_iso(),
+                "elapsed_sec": round(time.perf_counter() - t0, 4),
+                "message": str(exc),
+            }
+            busy_receipt["receipt_path"] = _persist_run_receipt(log_dir, busy_receipt)
+            return busy_receipt
+
+        def _ensure_preflight_under_lock(gpu_sid: str) -> Optional[Dict[str, Any]]:
+            nonlocal preflight_done
+            if preflight_done or batch_worker_fn is not None:
+                return None
             try:
                 _preflight_autorun_environment()
+                preflight_done = True
+                return None
             except Exception as exc:
+                _release_orch_gpu_lock(gpu_sid, pre_boot_abort=True, reason="preflight_failed")
                 err_code = getattr(exc, "code", None) or "PREFLIGHT_FAILED"
                 pf_receipt: Dict[str, Any] = {
                     "ok": False,
@@ -916,12 +943,12 @@ def run_batch_orchestrator_tick(
                     "dry_run": False,
                     "headless": eff_headless,
                     "lock_path": str(lock_path),
-                    "compile_sweep": compile_sweep,
-                    "compile_error": compile_error,
+                    "compile_sweep": None,
+                    "compile_error": None,
                     "demand": demand,
-                    "launched_queues": [],
-                    "colab_sessions_launched": 0,
-                    "workers": {},
+                    "launched_queues": list(launched_queues_seq),
+                    "colab_sessions_launched": sessions_launched_total,
+                    "workers": worker_results,
                     "preflight_error": {"code": str(err_code), "message": str(exc)},
                     "archived_count": 0,
                     "started_at": started_at,
@@ -932,27 +959,9 @@ def run_batch_orchestrator_tick(
                 pf_receipt["receipt_path"] = _persist_run_receipt(log_dir, pf_receipt)
                 return pf_receipt
 
-        runner_fn = batch_worker_fn if batch_worker_fn is not None else run_selenium_colab_batch_worker
-        max_runtime_sec = float(settings["session_soft_limit_sec"]) + 3600.0
-        keepalive_sec = float(settings["keepalive_interval_sec"])
-
-        staged_by_kind: Dict[str, Dict[str, Any]] = {}
-        worker_results: Dict[str, Dict[str, Any]] = {}
-        rounds_history: List[Dict[str, Any]] = []
-        launched_queues_seq: List[str] = []
-        sessions_launched_total = 0
-        sessions_written = True
-        ac_circuit_open = False
-        ac_circuit_reason: Optional[str] = None
-        ac_supervisor_state: Optional[str] = None
-        ac_zero_progress_streak = 0
-        ac_last_failures: List[Dict[str, Any]] = []
-        ac_cumulative_eps = 0
-        ac_cumulative_clips = 0
-
-        def _stage_one(qk: str, q_info: Mapping[str, Any]) -> Dict[str, Any]:
+        def _stage_one(qk: str, q_info: Mapping[str, Any], *, gpu_sid: Optional[str] = None) -> Dict[str, Any]:
             preload_turbo = _queue_requires_turbo_preload(qk, q_info)
-            return stage_batch_colab_notebook(
+            st = stage_batch_colab_notebook(
                 ch_store,
                 qk,
                 preload_turbo_lora=preload_turbo,
@@ -964,6 +973,9 @@ def run_batch_orchestrator_tick(
                 repo_dir=repo_dir,
                 env=eff_env,
             )
+            if gpu_sid:
+                st["gpu_lock_session_id"] = gpu_sid
+            return st
 
         def _execute_staged(qk: str, st_obj: Dict[str, Any], *, run_suffix: str = "") -> Dict[str, Any]:
             r_id = f"{orch_run_id}_{qk}{run_suffix}"
@@ -982,16 +994,33 @@ def run_batch_orchestrator_tick(
 
         if auto_continue:
             # Continuous multi-session Auto-Continue draining loop under held POSIX flock:
-            # Uses shared GCS progress-delta tracking, dead-worker + stale-lease reclamation,
-            # bounded 30-60s cooldown, and 3-strike BATCH_AUTOCONTINUE_CIRCUIT_OPEN circuit breaker.
+            # Releases Plane 4 BEFORE 30-60s cooldown and re-verifies + re-acquires Plane 4
+            # AFTER cooldown before staging Session N+1!
             cur_targets = list(targets)
             sleeper = sleep_fn if callable(sleep_fn) else time.sleep
             session_num = 0
             while cur_targets:
                 session_num += 1
                 target_qk, target_q_info = _select_next_fifo_target(cur_targets)
+                try:
+                    gpu_sid = _acquire_orch_gpu_lock(
+                        target_qk,
+                        _notebook_name_for_queue(target_qk),
+                        suffix=f"_s{session_num}",
+                    )
+                except ColabGPUBusyError as busy_exc:
+                    return _persist_gpu_busy_receipt(busy_exc)
+
+                pf_fail = _ensure_preflight_under_lock(gpu_sid)
+                if pf_fail is not None:
+                    return pf_fail
+
                 before_snap = snapshot_queue_progress(gcs, target_qk, queue_scope=queue_scope)
-                st_obj = _stage_one(target_qk, target_q_info)
+                try:
+                    st_obj = _stage_one(target_qk, target_q_info, gpu_sid=gpu_sid)
+                except Exception:
+                    _release_orch_gpu_lock(gpu_sid, pre_boot_abort=True, reason="staging_failed")
+                    raise
                 staged_by_kind[target_qk] = st_obj
 
                 _write_sessions_ledger(
@@ -1019,12 +1048,22 @@ def run_batch_orchestrator_tick(
                         "receipt": None,
                     }
 
+                w_ok = bool(w_res.get("ok"))
+                w_receipt = w_res.get("receipt") if isinstance(w_res.get("receipt"), Mapping) else None
+                term_ok = bool(isinstance(w_receipt, Mapping) and w_receipt.get("unassign_invoked") is True)
+                pre_abort = bool(w_res.get("pre_boot_abort", False))
+                # Release Plane 4 BEFORE cooldown / next session!
+                _release_orch_gpu_lock(
+                    gpu_sid,
+                    pre_boot_abort=pre_abort,
+                    terminal_verified=term_ok,
+                    reason=f"auto_continue_s{session_num}_done",
+                )
+
                 sessions_launched_total += 1
                 launched_queues_seq.append(target_qk)
                 worker_results[target_qk] = w_res
 
-                w_ok = bool(w_res.get("ok"))
-                w_receipt = w_res.get("receipt") if isinstance(w_res.get("receipt"), Mapping) else None
                 if (not w_ok) or (w_receipt is None):
                     try:
                         reclaim_jobs_for_dead_worker(
@@ -1036,13 +1075,6 @@ def run_batch_orchestrator_tick(
                     except Exception:
                         pass
 
-                demand = inspect_queues_demand(gcs, queue_scope=queue_scope)
-                if demand.get("any_pending_compile"):
-                    sw_next, sw_err_next = _run_compile_sweep_once()
-                    if sw_next is not None:
-                        compile_sweep = sw_next
-                    if sw_err_next is not None:
-                        compile_error = sw_err_next
                 try:
                     stale_reclaim_summary = reclaim_or_fail_expired_leases(gcs, queue_scope=queue_scope)
                 except Exception:
@@ -1137,10 +1169,8 @@ def run_batch_orchestrator_tick(
                 if not cur_targets:
                     ac_supervisor_state = "COMPLETED_EMPTY"
                     break
-        elif max_sessions == 1 and recheck_after_exit:
+        elif recheck_after_exit:
             # Single-session on-demand / safety-check drain loop with post-exit re-check
-            # (enforces strictly <= 1 active Colab notebook while seamlessly handling mixed
-            # scene+swap queues and shutdown-window arrival races before releasing POSIX flock)
             cur_targets = list(targets)
             max_rounds = max(1, int(max_recheck_rounds))
             for round_idx in range(max_rounds):
@@ -1148,7 +1178,24 @@ def run_batch_orchestrator_tick(
                     break
                 target_qk, target_q_info = _select_next_fifo_target(cur_targets)
                 pre_sig = frozenset(tuple(x) for x in (target_q_info.get("eligible_signatures") or []))
-                st_obj = _stage_one(target_qk, target_q_info)
+                try:
+                    gpu_sid = _acquire_orch_gpu_lock(
+                        target_qk,
+                        _notebook_name_for_queue(target_qk),
+                        suffix=f"_r{round_idx + 1}",
+                    )
+                except ColabGPUBusyError as busy_exc:
+                    return _persist_gpu_busy_receipt(busy_exc)
+
+                pf_fail = _ensure_preflight_under_lock(gpu_sid)
+                if pf_fail is not None:
+                    return pf_fail
+
+                try:
+                    st_obj = _stage_one(target_qk, target_q_info, gpu_sid=gpu_sid)
+                except Exception:
+                    _release_orch_gpu_lock(gpu_sid, pre_boot_abort=True, reason="staging_failed")
+                    raise
                 staged_by_kind[target_qk] = st_obj
 
                 _write_sessions_ledger(
@@ -1163,7 +1210,21 @@ def run_batch_orchestrator_tick(
                         }
                     ],
                 )
-                w_res = _execute_staged(target_qk, st_obj, run_suffix=f"_r{round_idx + 1}")
+                try:
+                    w_res = _execute_staged(target_qk, st_obj, run_suffix=f"_r{round_idx + 1}")
+                except Exception:
+                    _release_orch_gpu_lock(gpu_sid, pre_boot_abort=False, terminal_verified=False, reason="worker_exception")
+                    raise
+                w_receipt = w_res.get("receipt") if isinstance(w_res.get("receipt"), Mapping) else None
+                term_ok = bool(isinstance(w_receipt, Mapping) and w_receipt.get("unassign_invoked") is True)
+                pre_abort = bool(w_res.get("pre_boot_abort", False))
+                _release_orch_gpu_lock(
+                    gpu_sid,
+                    pre_boot_abort=pre_abort,
+                    terminal_verified=term_ok,
+                    reason=f"recheck_r{round_idx + 1}_done",
+                )
+
                 sessions_launched_total += 1
                 launched_queues_seq.append(target_qk)
                 worker_results[target_qk] = w_res
@@ -1179,16 +1240,7 @@ def run_batch_orchestrator_tick(
                 if not w_res.get("ok"):
                     break
 
-                # Immediate post-exit re-check while still holding POSIX flock
                 demand = inspect_queues_demand(gcs, queue_scope=queue_scope)
-                if demand.get("any_pending_compile"):
-                    sw_next, sw_err_next = _run_compile_sweep_once()
-                    if sw_next is not None:
-                        compile_sweep = sw_next
-                    if sw_err_next is not None:
-                        compile_error = sw_err_next
-                    demand = inspect_queues_demand(gcs, queue_scope=queue_scope)
-
                 post_stale = int((demand.get("episodes") or {}).get("stale_reclaimable_count") or 0) + int(
                     (demand.get("swap") or {}).get("stale_reclaimable_count") or 0
                 )
@@ -1206,49 +1258,68 @@ def run_batch_orchestrator_tick(
 
                 next_qk, next_q_info = _select_next_fifo_target(next_targets)
                 post_sig = frozenset(tuple(x) for x in (next_q_info.get("eligible_signatures") or []))
-                # Forward-progress stagnation guard: break if same queue made zero generation/state progress
                 if next_qk == target_qk and pre_sig and post_sig == pre_sig:
                     break
                 cur_targets = next_targets
         else:
-            for qk, q_info in targets:
-                staged_by_kind[qk] = _stage_one(qk, q_info)
+            # Strict 1-GPU Exclusivity (`max_concurrent_sessions = 1`): drain waiting queues strictly sequentially FIFO
+            remaining = list(targets)
+            ordered_targets: List[Tuple[str, Mapping[str, Any]]] = []
+            while remaining:
+                nxt = _select_next_fifo_target(remaining)
+                ordered_targets.append(nxt)
+                remaining.remove(nxt)
 
-            if len(targets) == 2 and max_sessions >= 2:
+            for seq_idx, (qk, q_info) in enumerate(ordered_targets, start=1):
+                try:
+                    gpu_sid = _acquire_orch_gpu_lock(
+                        qk,
+                        _notebook_name_for_queue(qk),
+                        suffix=f"_q{seq_idx}",
+                    )
+                except ColabGPUBusyError as busy_exc:
+                    return _persist_gpu_busy_receipt(busy_exc)
+
+                pf_fail = _ensure_preflight_under_lock(gpu_sid)
+                if pf_fail is not None:
+                    return pf_fail
+
+                try:
+                    st_obj = _stage_one(qk, q_info, gpu_sid=gpu_sid)
+                except Exception:
+                    _release_orch_gpu_lock(gpu_sid, pre_boot_abort=True, reason="staging_failed")
+                    raise
+                staged_by_kind[qk] = st_obj
+
                 _write_sessions_ledger(
                     sessions_path,
                     [
                         {
                             "queue_kind": qk,
-                            "worker_id": staged_by_kind[qk]["worker_id"],
-                            "notebook_name": staged_by_kind[qk]["notebook_name"],
+                            "worker_id": st_obj["worker_id"],
+                            "notebook_name": st_obj["notebook_name"],
                             "started_at": _utc_now_iso(),
                         }
-                        for qk in target_kinds
                     ],
                 )
-                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="platodoom-orch") as pool:
-                    fut_map = {qk: pool.submit(_execute_staged, qk, staged_by_kind[qk]) for qk in target_kinds}
-                    for qk, fut in fut_map.items():
-                        worker_results[qk] = fut.result()
-                        launched_queues_seq.append(qk)
-                        sessions_launched_total += 1
-            else:
-                for qk in target_kinds:
-                    _write_sessions_ledger(
-                        sessions_path,
-                        [
-                            {
-                                "queue_kind": qk,
-                                "worker_id": staged_by_kind[qk]["worker_id"],
-                                "notebook_name": staged_by_kind[qk]["notebook_name"],
-                                "started_at": _utc_now_iso(),
-                            }
-                        ],
-                    )
-                    worker_results[qk] = _execute_staged(qk, staged_by_kind[qk])
-                    launched_queues_seq.append(qk)
-                    sessions_launched_total += 1
+                try:
+                    w_res = _execute_staged(qk, st_obj)
+                except Exception:
+                    _release_orch_gpu_lock(gpu_sid, pre_boot_abort=False, terminal_verified=False, reason="worker_exception")
+                    raise
+                w_receipt = w_res.get("receipt") if isinstance(w_res.get("receipt"), Mapping) else None
+                term_ok = bool(isinstance(w_receipt, Mapping) and w_receipt.get("unassign_invoked") is True)
+                pre_abort = bool(w_res.get("pre_boot_abort", False))
+                _release_orch_gpu_lock(
+                    gpu_sid,
+                    pre_boot_abort=pre_abort,
+                    terminal_verified=term_ok,
+                    reason=f"sequential_{qk}_done",
+                )
+
+                worker_results[qk] = w_res
+                launched_queues_seq.append(qk)
+                sessions_launched_total += 1
 
         archived_count = 0
         try:
@@ -1269,9 +1340,9 @@ def run_batch_orchestrator_tick(
                 exit_code = 1
                 final_msg = ac_circuit_reason or BATCH_AUTOCONTINUE_CIRCUIT_OPEN_CODE
             else:
-                overall_ok = compile_error is None
-                status_str = "COMPLETED" if overall_ok else "COMPLETED_WITH_COMPILE_ERROR"
-                exit_code = 0 if overall_ok else 2
+                overall_ok = True
+                status_str = "COMPLETED"
+                exit_code = 0
                 final_msg = (
                     f"Auto-Continue batch run drained backlog ({status_str}) across {sessions_launched_total} "
                     f"session(s) ({ac_cumulative_eps} episode(s), {ac_cumulative_clips} clip checkpoint(s)) "
@@ -1283,15 +1354,11 @@ def run_batch_orchestrator_tick(
                 if rounds_history
                 else all(bool(w.get("ok")) for w in worker_results.values())
             )
-            overall_ok = workers_ok and (compile_error is None)
-            status_str = (
-                "COMPLETED"
-                if overall_ok
-                else ("COMPLETED_WITH_COMPILE_ERROR" if workers_ok else "WORKER_ERROR")
-            )
-            exit_code = 0 if overall_ok else (2 if workers_ok else 1)
+            overall_ok = workers_ok
+            status_str = "COMPLETED" if overall_ok else "WORKER_ERROR"
+            exit_code = 0 if overall_ok else 1
             final_msg = (
-                f"Batch run finished ({status_str}) across {target_kinds} in {round(time.perf_counter() - t0, 1)}s."
+                f"Batch run finished ({status_str}) across {launched_queues_seq} in {round(time.perf_counter() - t0, 1)}s."
             )
 
         final_receipt: Dict[str, Any] = {
@@ -1320,8 +1387,8 @@ def run_batch_orchestrator_tick(
             "execution_plan": execution_plan,
             "max_concurrent_sessions": max_sessions,
             "lock_path": str(lock_path),
-            "compile_sweep": compile_sweep,
-            "compile_error": compile_error,
+            "compile_sweep": None,
+            "compile_error": None,
             "stale_reclaim": stale_reclaim_summary,
             "demand": demand,
             "launched_queues": launched_queues_seq,
