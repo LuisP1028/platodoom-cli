@@ -725,8 +725,27 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
         self.assertEqual(ok_json["item"]["aspect_ratio"], "9:16")
         self.assertLessEqual(ok_json["item"]["duration_sec"], 15.0)
 
+    def _wait_for_job_state(
+        self,
+        batch_job_id: str,
+        target_states: Sequence[str],
+        *,
+        timeout_sec: float = 10.0,
+    ) -> Dict[str, Any]:
+        targets = {str(s).upper() for s in target_states}
+        deadline = time.monotonic() + float(timeout_sec)
+        last_view: Dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            code, _, raw = _http_request(f"{self.api_base}/api/web/jobs/{batch_job_id}")
+            self.assertEqual(code, 200)
+            last_view = json.loads(raw.decode("utf-8"))
+            if str(last_view.get("state") or "").upper() in targets:
+                return last_view
+            time.sleep(0.05)
+        self.fail(f"Job '{batch_job_id}' did not reach {sorted(targets)} within {timeout_sec}s; last={last_view}")
+
     def test_06_custom_scene_caps_auto_seed_and_closed_loop_status(self) -> None:
-        """Verifies Custom Scene MiniMax-H3 cap rejections (400), blank-scenario Seed Bank draw, and live job status."""
+        """Verifies Custom Scene pure-native caps (400 RETIRED_VOICE_MODE), HTTP 202 async compile, and closed-loop status."""
         seed_starter_gcs_assets(self.gcs, ensure_public_read=True)
         people_ref = {"name": "starter_knight_paladin.png", "object_path": "refs/people/starter_knight_paladin.png", "kind": "person", "category": "people"}
 
@@ -750,27 +769,19 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
         )
         self.assertEqual(c10, 400)
 
-        # > 3 voice refs -> HTTP 400
+        # Any legacy voice_refs (1, 4, or >15s) -> HTTP 400 RETIRED_VOICE_MODE (FS-050 §3.4)
         v_ref = {"name": "v1.wav", "object_path": "refs/voices/v1.wav", "duration_sec": 3.0}
-        bv4 = json.dumps({"channel_id": "knightcore", "visual_refs": [people_ref], "voice_refs": [v_ref] * 4}).encode("utf-8")
-        cv4, _, _ = _http_request(
-            f"{self.api_base}/api/web/submit/scene",
-            method="POST",
-            headers={"Content-Type": "application/json", "Content-Length": str(len(bv4))},
-            body=bv4,
-        )
-        self.assertEqual(cv4, 400)
-
-        # > 15.0s combined voice duration -> HTTP 400
         v_long = {"name": "v2.wav", "object_path": "refs/voices/v2.wav", "duration_sec": 6.0}
-        bvd = json.dumps({"channel_id": "knightcore", "visual_refs": [people_ref], "voice_refs": [v_long] * 3}).encode("utf-8")
-        cvd, _, _ = _http_request(
-            f"{self.api_base}/api/web/submit/scene",
-            method="POST",
-            headers={"Content-Type": "application/json", "Content-Length": str(len(bvd))},
-            body=bvd,
-        )
-        self.assertEqual(cvd, 400)
+        for bad_voices in ([v_ref], [v_ref] * 4, [v_long] * 3):
+            bv = json.dumps({"channel_id": "knightcore", "visual_refs": [people_ref], "voice_refs": bad_voices}).encode("utf-8")
+            cv, _, rv = _http_request(
+                f"{self.api_base}/api/web/submit/scene",
+                method="POST",
+                headers={"Content-Type": "application/json", "Content-Length": str(len(bv))},
+                body=bv,
+            )
+            self.assertEqual(cv, 400)
+            self.assertEqual(json.loads(rv.decode("utf-8"))["error"], "RETIRED_VOICE_MODE")
 
         # Valid Custom Scene with blank scenario (auto Seed Bank draw) + 16:9 toggle + FS-035 turbo_8step profile & locked 1 clip
         valid_scene = json.dumps(
@@ -784,6 +795,7 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
                 "rng_seed": 7,
             }
         ).encode("utf-8")
+        t_sub = time.perf_counter()
         sc_code, _, sc_raw = _http_request(
             f"{self.api_base}/api/web/submit/scene",
             method="POST",
@@ -794,19 +806,24 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
             },
             body=valid_scene,
         )
-        self.assertEqual(sc_code, 200)
+        self.assertLessEqual(time.perf_counter() - t_sub, 2.0)
+        self.assertEqual(sc_code, 202)
         sc_res = json.loads(sc_raw.decode("utf-8"))
-        self.assertEqual(sc_res["state"], "QUEUED")
+        self.assertEqual(sc_res["state"], "PENDING_COMPILE")
+        self.assertEqual(sc_res["status_label"], "Preparing Prompt")
         self.assertEqual(sc_res["queue_kind"], "episodes")
-        self.assertGreaterEqual(sc_res["queue_position"], 1)
-        self.assertIn("Queued — #", sc_res["status_label"])
-        self.assertEqual(sc_res["job"]["render_profile_id"], "turbo_8step")
-        self.assertEqual(sc_res["job"]["aspect_ratio"], "16:9")
         self.assertTrue(str(sc_res.get("gcs_prefix") or "").startswith("platodoomsocial/"))
         self.assertIn(sc_res["metadata_path"], self.gcs_state.objects)
 
-        # Simulate Colab FIFO worker claiming, rendering, and completing job -> verify GET /api/web/jobs/<id>
+        # Background compile pool transitions PENDING_COMPILE -> QUEUED asynchronously
         jid = sc_res["batch_job_id"]
+        queued_view = self._wait_for_job_state(jid, ("QUEUED",))
+        self.assertGreaterEqual(queued_view["queue_position"], 1)
+        self.assertIn("Queued — #", queued_view["status_label"])
+        self.assertEqual(queued_view["job"]["render_profile_id"], "turbo_8step")
+        self.assertEqual(queued_view["job"]["aspect_ratio"], "16:9")
+
+        # Simulate Colab FIFO worker claiming, rendering, and completing job -> verify GET /api/web/jobs/<id>
         claimed_res = claim_next_fifo_job(self.gcs, "episodes", worker_id="test-colab-worker")
         self.assertIsNotNone(claimed_res)
         assert claimed_res is not None
@@ -847,8 +864,8 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
         self.assertTrue(done_view["outputs"]["public_web_video_url"].endswith(f"/web_{ep_id}.mp4"))
         self.assertTrue(done_view["outputs"]["public_poster_url"].endswith(f"/poster_{ep_id}.jpg"))
 
-    def test_07_character_swap_validation_and_pending_compile_fallback(self) -> None:
-        """Verifies Character Swap single-character, <=15s, required target_description, and 202 PENDING_COMPILE fallback."""
+    def test_07_character_swap_validation_and_async_compile_lifecycle(self) -> None:
+        """Verifies Character Swap single-character, <=15s, required target_description, HTTP 202 async compile, and failure refund."""
         seed_starter_gcs_assets(self.gcs, ensure_public_read=True)
         char_ref = {"name": "starter_knight_paladin.png", "object_path": "refs/people/starter_knight_paladin.png"}
         vid_ref = {"name": "starter_stage_solo_9x16.mp4", "object_path": "refs/videos/starter_stage_solo_9x16.mp4", "duration_sec": 4.0}
@@ -888,7 +905,7 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
         self.assertEqual(nt_code, 400)
         self.assertEqual(json.loads(nt_raw.decode("utf-8"))["error"], "MISSING_SAM_TARGET_DESCRIPTION")
 
-        # Valid Character Swap submission -> compiles inline to QUEUED swap_hero_30step
+        # Valid Character Swap submission -> returns HTTP 202 PENDING_COMPILE, compiles asynchronously to QUEUED swap_hero_30step
         b_ok = json.dumps(
             {
                 "character_image": char_ref,
@@ -906,13 +923,15 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
             },
             body=b_ok,
         )
-        self.assertEqual(sw_code, 200)
+        self.assertEqual(sw_code, 202)
         sw_res = json.loads(sw_raw.decode("utf-8"))
-        self.assertEqual(sw_res["state"], "QUEUED")
+        self.assertEqual(sw_res["state"], "PENDING_COMPILE")
+        self.assertEqual(sw_res["status_label"], "Preparing Prompt")
         self.assertEqual(sw_res["queue_kind"], "swap")
-        self.assertEqual(sw_res["job"]["render_profile_id"], "swap_hero_30step")
+        sw_queued = self._wait_for_job_state(sw_res["batch_job_id"], ("QUEUED",))
+        self.assertEqual(sw_queued["job"]["render_profile_id"], "swap_hero_30step")
 
-        # Simulate transient Gemini timeout -> leaves job in PENDING_COMPILE (HTTP 202) for cron sweep
+        # Induced background provider failure -> HTTP 202 -> FAILED with redacted error & refunded SQLite quota!
         type(self).compiler_fail_next = True
         try:
             sw2_code, _, sw2_raw = _http_request(
@@ -929,9 +948,27 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
             sw2_res = json.loads(sw2_raw.decode("utf-8"))
             self.assertEqual(sw2_res["state"], "PENDING_COMPILE")
             self.assertEqual(sw2_res["status_label"], "Preparing Prompt")
-            self.assertTrue(sw2_res["compile_deferred"])
+            sw2_failed = self._wait_for_job_state(sw2_res["batch_job_id"], ("FAILED",))
+            self.assertEqual(sw2_failed["state"], "FAILED")
+            self.assertTrue((sw2_failed.get("error") or {}).get("message"))
         finally:
             type(self).compiler_fail_next = False
+
+        # Visitor's refunded anonymous quota immediately allows a fresh submission from the same IP!
+        sw3_code, _, sw3_raw = _http_request(
+            f"{self.api_base}/api/web/submit/swap",
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(b_ok)),
+                "CF-Connecting-IP": "198.51.100.13",
+            },
+            body=b_ok,
+        )
+        self.assertEqual(sw3_code, 202)
+        sw3_res = json.loads(sw3_raw.decode("utf-8"))
+        sw3_queued = self._wait_for_job_state(sw3_res["batch_job_id"], ("QUEUED",))
+        self.assertEqual(sw3_queued["state"], "QUEUED")
 
     def test_08_cloudflare_tunnel_helpers_and_cli_entrypoints(self) -> None:
         """Verifies Cloudflare Tunnel URL parser, launchd plist generation, and `platodoom web-api` CLI."""

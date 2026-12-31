@@ -1,25 +1,33 @@
 """
-platodoom/gemini_compiler.py — SSH Server Mac Direct Gemini API Prompt Compiler &
-`PENDING_COMPILE -> QUEUED` Batch Sweep Engine (Spec 004 §3.1).
+platodoom/gemini_compiler.py — Universal Website LLM Prompt Compiler (`gemini` + Part 1
+`platodoom/llm_providers.py` Registry) & Non-Blocking Per-Job Compile Lock Helpers.
 
-Key Architectural Invariants:
-  - Reuses the single configured Gemini API key (`PLATODOOM_GEMINI_API_KEY` / `GEMINI_API_KEY` /
-    `films.gemini_api_key`) with ZERO `agy` CLI installation/login and ZERO `craft-lookup` MCP probing.
-  - Enforces hard `<= 45.0 s` wall-clock timeout per compilation (`<= 15 s` p50 target).
-  - Fails fast immediately (`0` retries) on missing key or HTTP `401`/`402`/`403` auth/billing errors
-    (`FatalGeminiAuthOrBillingError`), halting remaining Gemini calls in a sweep while allowing
-    already-compiled `QUEUED` jobs to launch and render on Colab unblocked.
-  - Custom Scene Website Contract: strictly `1` clip, `realism_30step`, `9:16` (`768×1344` default)
-    or `16:9` (`1344×768`), `1–9` visual refs, `0–3` voice refs (`<= 15.0s`), custom scenario OR
-    auto-drawn Seed Bank scenario + automatic co-star fill from `refs/people/`.
-  - Character Swap Website Contract: strictly `swap_hero_30step`, `execution_mode = "full_swap"`,
-    `1` `<Picture 1>`, `1` verified `<= 15.0s` `<Video 1>`, user `target_description` mapped into
-    `sam_config.target_description` (`recover_empty_frames = True`), 6-section prompt, zero `r34l1sm`.
+Key Architectural Invariants (FS-050 Part 7):
+  - Routes website compilation through the unified provider-agnostic LLM registry
+    (`platodoom/llm_providers.py`), defaulting to Direct Google Gemini when configured or
+    auto-selecting any configured Lane 1 API provider (e.g., HF Inference Router via `HF_TOKEN`,
+    Anthropic, OpenRouter, OpenAI, xAI, custom OpenAI-compatible URL) with ZERO arbitrary
+    wall-clock compile timeouts (bounded `<= 10.0 s` TCP/TLS connect, unbounded generation read
+    with active `CancellationToken` abort).
+  - Gemini Thinking Bug Fixes: `_extract_text_from_genai_response()` inspects `candidates[].content.parts`
+    before `.text`, strictly excludes `part.thought == True` blocks from visible JSON text, and
+    never injects hardcoded low `temperature: 0.4` when thinking is active.
+  - Fails fast immediately (`0` retries) on missing credentials or HTTP `401`/`402`/`403` auth/billing
+    errors (`FatalGeminiAuthOrBillingError`), scrubbing ALL configured provider secrets via
+    `llm_providers.scrub_secrets_text()`.
+  - 100% Pure Native MiniMax-H3 Audio: rejects retired `voice_mode`, `voice_swap`, `voice_refs`,
+    `voice_references`, `voices`, locked `dialogue_track`, and `<Audio N>` tokens with
+    `HTTP 400 RETIRED_VOICE_MODE`; enforces per-clip `realism_lora_active` (OFF with zero `r34l1sm`
+    on talking clips while preserving episode-level `realism_30step`).
+  - Character Swap Website Contract: `swap_hero_30step` / `swap_turbo_8step`, `execution_mode = "full_swap"`,
+    `1` `<Picture 1>`, `1` verified `<= 15.0 s` `<Video 1>`, required `target_description` mapped into
+    `sam_config.target_description` (`recover_empty_frames = True`), zero `r34l1sm`.
 """
 
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -51,14 +59,34 @@ from platodoom.batch_queue import (
 )
 from platodoom.config import DEFAULT_USER_CONFIG_SCHEMA, load_user_config, resolve_platodoom_home
 from platodoom.gcs_storage import normalize_creator_handle, normalize_creator_user_id
+from platodoom.llm_providers import (
+    CONNECT_TIMEOUT_SEC,
+    CancellationToken,
+    GEMINI_API_BASE_URL,
+    LLMProviderError,
+    OPENAI_COMPAT_PRESETS,
+    _stdlib_http_request,
+    _strip_think_tags,
+    collect_configured_secrets,
+    extract_reasoning_and_content,
+    invoke_llm_structured_json,
+    normalize_thinking_intent,
+    resolve_provider,
+    resolve_provider_credential,
+    scrub_secrets_text,
+)
 from platodoom.person_ortho import FatalGeminiAuthOrBillingError, _classify_gemini_fatal_error
 
 DEFAULT_GEMINI_COMPILER_MODEL: str = str(
     DEFAULT_USER_CONFIG_SCHEMA["batch"].get("gemini_compiler_model") or "gemini-2.5-flash"
 )
-HARD_COMPILE_TIMEOUT_SEC: float = 45.0
 WEBSITE_SWAP_MAX_DURATION_SEC: float = 15.0
 GEMINI_REST_API_BASE: str = "https://generativelanguage.googleapis.com/v1beta/models"
+
+_KNOWN_NON_THINKING_GEMINI_RE: re.Pattern[str] = re.compile(
+    r"^gemini-(?:1\.0|1\.5|2\.0)(?:-|$)",
+    re.IGNORECASE,
+)
 
 _SECOND_SUBJECT_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"<\s*Subject\s*2\s*>", re.IGNORECASE),
@@ -147,28 +175,450 @@ def _sanitize_schema_for_legacy_genai(schema: Any) -> Any:
     return schema
 
 
+@dataclass(frozen=True)
+class WebsiteCompilerSpec:
+    """Resolved provider/model/thinking specification for Public Website prompt compilation."""
+
+    backend: str
+    provider_id: str
+    preset_id: Optional[str]
+    base_url: Optional[str]
+    model_id: Optional[str]
+    thinking: Any
+    lane: str
+    configured: bool
+    missing_code: Optional[str] = None
+    missing_message: Optional[str] = None
+
+
+def _resolve_effective_gemini_temperature(
+    model_id: str,
+    thinking: Any,
+    temperature: Optional[float],
+) -> Optional[float]:
+    """
+    Omits `temperature` on Gemini thinking runs (including Gemini 2.5 Flash and Gemini 3+
+    default thinking). Only emits an explicit caller `temperature` when thinking is
+    explicitly disabled (`off`/`none`) or the target model is a known non-thinking model
+    (`gemini-1.0`/`1.5`/`2.0`).
+    """
+    if temperature is None:
+        return None
+    norm_intent = normalize_thinking_intent(thinking) if thinking is not None else "default"
+    clean_id = str(model_id or "").strip()
+    if clean_id.startswith("models/"):
+        clean_id = clean_id[len("models/") :]
+    if norm_intent == "off" or bool(_KNOWN_NON_THINKING_GEMINI_RE.match(clean_id)):
+        return float(temperature)
+    return None
+
+
+def resolve_website_compiler_spec(
+    *,
+    compiler_backend: Optional[str] = None,
+    preset: Optional[str] = None,
+    base_url: Optional[str] = None,
+    model_id: Optional[str] = None,
+    thinking: Any = None,
+    api_key: Optional[str] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    genai_client_fn: Optional[Callable[..., Any]] = None,
+) -> WebsiteCompilerSpec:
+    """
+    Single source of truth resolving the Public Website LLM compiler provider, model,
+    base URL, thinking intent, and credential readiness:
+      1. Explicit override (`compiler_backend` arg -> `PLATODOOM_WEB_COMPILER_BACKEND` ->
+         `config["web_api"]["compiler_backend"]` -> `config["compiler_backend"]`) resolves
+         via `llm_providers.resolve_provider(...)` (supports any Lane 1 API, `"auto"`, or CLI).
+      2. Injected `genai_client_fn` test hook (without an explicit non-Gemini override) resolves
+         to Direct Gemini (`configured=True`).
+      3. Default server auto-selection (headless public server):
+         a. Direct Gemini when a Gemini API key is configured;
+         b. Else highest-priority configured Lane 1 API (`hf_router` via `HF_TOKEN`, `anthropic`,
+            `openrouter`, `openai`, `xai`, or configured custom `openai_compat` `base_url`) —
+            never silently invoking local interactive Lane 2 CLIs on a public server;
+         c. Else fails fast (`configured=False`, `missing_code="GEMINI_API_KEY_MISSING"`).
+    """
+    eff_env = dict(env) if env is not None else dict(os.environ)
+    web_cfg = (
+        config.get("web_api")
+        if (isinstance(config, Mapping) and isinstance(config.get("web_api"), Mapping))
+        else {}
+    )
+    loaded_cfg: Optional[Dict[str, Any]] = None
+
+    def _get_loaded_cfg() -> Dict[str, Any]:
+        nonlocal loaded_cfg
+        if loaded_cfg is None:
+            loaded_cfg = load_user_config(env=eff_env)
+        return loaded_cfg
+
+    explicit_backend = str(
+        compiler_backend
+        or eff_env.get("PLATODOOM_WEB_COMPILER_BACKEND")
+        or web_cfg.get("compiler_backend")
+        or (config.get("compiler_backend") if isinstance(config, Mapping) else "")
+        or ""
+    ).strip()
+    if not explicit_backend:
+        disk_web_cfg = _get_loaded_cfg().get("web_api")
+        if isinstance(disk_web_cfg, Mapping) and str(disk_web_cfg.get("compiler_backend") or "").strip():
+            explicit_backend = str(disk_web_cfg.get("compiler_backend") or "").strip()
+
+    eff_preset = (
+        str(
+            preset
+            or eff_env.get("PLATODOOM_WEB_COMPILER_PRESET")
+            or web_cfg.get("compiler_preset")
+            or ""
+        ).strip()
+        or None
+    )
+    eff_base_url = (
+        str(
+            base_url
+            or eff_env.get("PLATODOOM_WEB_COMPILER_BASE_URL")
+            or web_cfg.get("compiler_base_url")
+            or ""
+        ).strip()
+        or None
+    )
+    eff_model = (
+        str(
+            model_id
+            or eff_env.get("PLATODOOM_WEB_COMPILER_MODEL")
+            or web_cfg.get("compiler_model")
+            or ""
+        ).strip()
+        or None
+    )
+    eff_thinking = (
+        thinking
+        if thinking is not None
+        else (
+            str(
+                eff_env.get("PLATODOOM_WEB_COMPILER_THINKING")
+                or web_cfg.get("compiler_thinking")
+                or ""
+            ).strip()
+            or None
+        )
+    )
+
+    if explicit_backend:
+        try:
+            resolved = resolve_provider(
+                explicit_backend,
+                preset=eff_preset,
+                base_url=eff_base_url,
+                model_id=eff_model,
+                config=config,
+                env=eff_env,
+            )
+        except LLMProviderError as exc:
+            return WebsiteCompilerSpec(
+                backend=explicit_backend,
+                provider_id=str(exc.provider_id or "auto"),
+                preset_id=eff_preset,
+                base_url=eff_base_url,
+                model_id=eff_model,
+                thinking=eff_thinking,
+                lane="api",
+                configured=False,
+                missing_code=str(exc.code or "NO_LLM_COMPILER_CONFIGURED"),
+                missing_message=str(exc.message or "No LLM compiler provider is configured."),
+            )
+
+        out_base_url = eff_base_url or resolved.base_url
+        out_model = eff_model or resolved.model_id
+        if resolved.provider_id == "gemini":
+            out_base_url = out_base_url or GEMINI_REST_API_BASE
+            out_model = resolve_compiler_model_id(model_id=out_model, config=config, env=eff_env)
+
+        out_thinking = eff_thinking if eff_thinking is not None else resolved.default_thinking
+
+        if resolved.provider_id == "gemini" and genai_client_fn is not None:
+            return WebsiteCompilerSpec(
+                backend=resolved.provider_id,
+                provider_id=resolved.provider_id,
+                preset_id=resolved.preset_id,
+                base_url=out_base_url,
+                model_id=out_model,
+                thinking=out_thinking,
+                lane=resolved.lane,
+                configured=True,
+            )
+
+        if resolved.lane == "api":
+            requires_key = resolved.provider_id in ("hf_router", "anthropic", "gemini") or (
+                resolved.provider_id == "openai_compat"
+                and bool(OPENAI_COMPAT_PRESETS.get(resolved.preset_id or "custom", {}).get("requires_api_key"))
+            )
+            if resolved.provider_id == "gemini":
+                key_val, _ = resolve_compiler_gemini_api_key(api_key=api_key, config=config, env=eff_env)
+            else:
+                key_val_opt, _ = resolve_provider_credential(
+                    resolved.provider_id,
+                    preset_id=resolved.preset_id,
+                    explicit_api_key=api_key,
+                    config=config,
+                    env=eff_env,
+                )
+                key_val = str(key_val_opt or "")
+            if requires_key and not key_val:
+                if resolved.provider_id == "gemini":
+                    return WebsiteCompilerSpec(
+                        backend="gemini",
+                        provider_id="gemini",
+                        preset_id=None,
+                        base_url=out_base_url,
+                        model_id=out_model,
+                        thinking=out_thinking,
+                        lane="api",
+                        configured=False,
+                        missing_code="GEMINI_API_KEY_MISSING",
+                        missing_message=(
+                            "Gemini API key is not configured on the SSH Server Mac. "
+                            "Set PLATODOOM_GEMINI_API_KEY / GEMINI_API_KEY (or configure HF_TOKEN / "
+                            "PLATODOOM_WEB_COMPILER_BACKEND) before accepting public renders."
+                        ),
+                    )
+                return WebsiteCompilerSpec(
+                    backend=resolved.backend_alias or resolved.provider_id,
+                    provider_id=resolved.provider_id,
+                    preset_id=resolved.preset_id,
+                    base_url=out_base_url,
+                    model_id=out_model,
+                    thinking=out_thinking,
+                    lane="api",
+                    configured=False,
+                    missing_code="NO_LLM_COMPILER_CONFIGURED",
+                    missing_message=(
+                        f"Missing API credential for configured website compiler backend "
+                        f"'{resolved.provider_id}' (preset={resolved.preset_id})."
+                    ),
+                )
+            return WebsiteCompilerSpec(
+                backend=resolved.backend_alias or resolved.provider_id,
+                provider_id=resolved.provider_id,
+                preset_id=resolved.preset_id,
+                base_url=out_base_url,
+                model_id=out_model,
+                thinking=out_thinking,
+                lane="api",
+                configured=True,
+            )
+
+        # Explicit Lane 2 CLI backend
+        cli_ready = bool(resolved.executable_path)
+        return WebsiteCompilerSpec(
+            backend=resolved.backend_alias or resolved.provider_id,
+            provider_id=resolved.provider_id,
+            preset_id=None,
+            base_url=None,
+            model_id=out_model,
+            thinking=out_thinking,
+            lane="cli",
+            configured=cli_ready,
+            missing_code=None if cli_ready else "NO_LLM_COMPILER_CONFIGURED",
+            missing_message=None if cli_ready else f"Configured CLI compiler '{resolved.provider_id}' was not found on PATH.",
+        )
+
+    # No explicit override: injected genai_client_fn test hook resolves directly to Gemini
+    if genai_client_fn is not None:
+        return WebsiteCompilerSpec(
+            backend="gemini",
+            provider_id="gemini",
+            preset_id=None,
+            base_url=eff_base_url or GEMINI_REST_API_BASE,
+            model_id=resolve_compiler_model_id(model_id=eff_model, config=config, env=eff_env),
+            thinking=eff_thinking,
+            lane="api",
+            configured=True,
+        )
+
+    # Default headless server priority: Direct Gemini first, then configured Lane 1 API providers
+    gem_key, _ = resolve_compiler_gemini_api_key(api_key=api_key, config=config, env=eff_env)
+    if gem_key:
+        return WebsiteCompilerSpec(
+            backend="gemini",
+            provider_id="gemini",
+            preset_id=None,
+            base_url=eff_base_url or GEMINI_REST_API_BASE,
+            model_id=resolve_compiler_model_id(model_id=eff_model, config=config, env=eff_env),
+            thinking=eff_thinking,
+            lane="api",
+            configured=True,
+        )
+
+    for candidate_backend, candidate_provider, candidate_preset in (
+        ("hf_router", "hf_router", None),
+        ("anthropic", "anthropic", None),
+        ("openrouter", "openai_compat", "openrouter"),
+        ("openai", "openai_compat", "openai"),
+        ("xai", "openai_compat", "xai"),
+    ):
+        cred, _ = resolve_provider_credential(
+            candidate_provider,
+            preset_id=candidate_preset,
+            config=config,
+            env=eff_env,
+        )
+        if cred:
+            resolved = resolve_provider(
+                candidate_backend,
+                preset=candidate_preset,
+                base_url=eff_base_url,
+                model_id=eff_model,
+                config=config,
+                env=eff_env,
+            )
+            return WebsiteCompilerSpec(
+                backend=resolved.backend_alias or resolved.provider_id,
+                provider_id=resolved.provider_id,
+                preset_id=resolved.preset_id,
+                base_url=eff_base_url or resolved.base_url,
+                model_id=eff_model or resolved.model_id,
+                thinking=eff_thinking if eff_thinking is not None else resolved.default_thinking,
+                lane="api",
+                configured=True,
+            )
+
+    # Configured custom OpenAI-compatible base URL (no key required)
+    merged_cfg = dict(_get_loaded_cfg())
+    if isinstance(config, Mapping):
+        merged_cfg.update(config)
+    providers_cfg = (
+        merged_cfg.get("llm_providers", {}).get("providers", {})
+        if isinstance(merged_cfg.get("llm_providers"), Mapping)
+        else {}
+    )
+    custom_url = eff_base_url or ""
+    custom_model = eff_model
+    custom_preset = eff_preset or "custom"
+    if not custom_url and isinstance(providers_cfg, Mapping):
+        for slot_name in ("custom", "openai_compat"):
+            slot = providers_cfg.get(slot_name)
+            if isinstance(slot, Mapping) and str(slot.get("base_url") or "").strip():
+                custom_url = str(slot.get("base_url") or "").strip()
+                custom_model = custom_model or (str(slot.get("model_id") or "").strip() or None)
+                custom_preset = str(slot.get("preset") or custom_preset or "custom").strip() or "custom"
+                break
+    if custom_url:
+        resolved = resolve_provider(
+            "openai_compat",
+            preset=custom_preset,
+            base_url=custom_url,
+            model_id=custom_model,
+            config=config,
+            env=eff_env,
+        )
+        return WebsiteCompilerSpec(
+            backend=resolved.backend_alias or resolved.provider_id,
+            provider_id=resolved.provider_id,
+            preset_id=resolved.preset_id,
+            base_url=resolved.base_url,
+            model_id=resolved.model_id,
+            thinking=eff_thinking if eff_thinking is not None else resolved.default_thinking,
+            lane="api",
+            configured=True,
+        )
+
+    return WebsiteCompilerSpec(
+        backend="gemini",
+        provider_id="gemini",
+        preset_id=None,
+        base_url=eff_base_url or GEMINI_REST_API_BASE,
+        model_id=resolve_compiler_model_id(model_id=eff_model, config=config, env=eff_env),
+        thinking=eff_thinking,
+        lane="api",
+        configured=False,
+        missing_code="GEMINI_API_KEY_MISSING",
+        missing_message=(
+            "Gemini API key is not configured on the SSH Server Mac (and no fallback Lane 1 LLM API "
+            "credential such as HF_TOKEN / ANTHROPIC_API_KEY / OPENAI_API_KEY is configured). "
+            "Set PLATODOOM_GEMINI_API_KEY / GEMINI_API_KEY, HF_TOKEN, or PLATODOOM_WEB_COMPILER_BACKEND."
+        ),
+    )
+
+
 def _extract_text_from_genai_response(resp: Any) -> str:
+    """
+    Extracts strictly visible text from a Gemini REST dict or `google-genai` SDK response:
+      - Inspects `candidates[].content.parts` BEFORE falling back to `.text` (preventing
+        SDK `.text` contamination from thought parts).
+      - Strictly excludes every part where `part.thought is True` (both dict & SDK object).
+      - Strips fallback `<think>...</think>` tags and fails fast with
+        `COMPLETION_TRUNCATED_LENGTH` when `finishReason` is `MAX_TOKENS`/`LENGTH` with empty
+        visible output.
+    """
     if isinstance(resp, str):
-        return resp
+        visible, _ = _strip_think_tags(resp)
+        return visible
+
     if isinstance(resp, Mapping):
-        if "candidates" in resp and isinstance(resp["candidates"], list):
-            for cand in resp["candidates"]:
-                if isinstance(cand, Mapping):
-                    content = cand.get("content")
-                    if isinstance(content, Mapping) and isinstance(content.get("parts"), list):
-                        chunks = [str(p.get("text") or "") for p in content["parts"] if isinstance(p, Mapping) and p.get("text")]
-                        if chunks:
-                            return "".join(chunks)
+        if ("candidates" in resp and isinstance(resp["candidates"], list)) or "error" in resp:
+            extracted = extract_reasoning_and_content(
+                resp,
+                provider_kind="gemini",
+                provider_id="gemini",
+            )
+            return extracted.content
         return json.dumps(resp, ensure_ascii=False)
+
+    # SDK GenerateContentResponse object: normalize `candidates` BEFORE reading `.text`
+    raw_cands = getattr(resp, "candidates", None)
+    if raw_cands:
+        norm_cands: List[Dict[str, Any]] = []
+        for cand in raw_cands:
+            if isinstance(cand, Mapping):
+                norm_cands.append(dict(cand))
+                continue
+            content = getattr(cand, "content", None)
+            raw_parts = getattr(content, "parts", None) or []
+            norm_parts: List[Dict[str, Any]] = []
+            for p in raw_parts:
+                if isinstance(p, Mapping):
+                    norm_parts.append(dict(p))
+                    continue
+                p_dict: Dict[str, Any] = {}
+                if getattr(p, "thought", False) is True:
+                    p_dict["thought"] = True
+                p_text = getattr(p, "text", None)
+                if p_text is not None:
+                    p_dict["text"] = str(p_text)
+                sig = getattr(p, "thought_signature", None) or getattr(p, "thoughtSignature", None)
+                if sig is not None:
+                    p_dict["thoughtSignature"] = sig
+                norm_parts.append(p_dict)
+            finish = getattr(cand, "finish_reason", None)
+            if finish is None:
+                finish = getattr(cand, "finishReason", None)
+            if finish is not None:
+                if hasattr(finish, "name"):
+                    finish = finish.name
+                else:
+                    finish_str = str(finish)
+                    if "." in finish_str:
+                        finish_str = finish_str.rsplit(".", 1)[-1]
+                    finish = finish_str
+            cand_dict: Dict[str, Any] = {"content": {"parts": norm_parts}}
+            if finish is not None:
+                cand_dict["finishReason"] = str(finish)
+            norm_cands.append(cand_dict)
+
+        extracted = extract_reasoning_and_content(
+            {"candidates": norm_cands},
+            provider_kind="gemini",
+            provider_id="gemini",
+        )
+        return extracted.content
+
     direct_txt = getattr(resp, "text", None)
     if isinstance(direct_txt, str) and direct_txt.strip():
-        return direct_txt
-    for cand in getattr(resp, "candidates", None) or []:
-        content = getattr(cand, "content", None)
-        parts = getattr(content, "parts", None) or []
-        chunks = [str(getattr(p, "text", "") or "") for p in parts if getattr(p, "text", None)]
-        if chunks:
-            return "".join(chunks)
+        visible, _ = _strip_think_tags(direct_txt)
+        return visible
     return ""
 
 
@@ -179,14 +629,26 @@ def _call_gemini_rest_fallback(
     system_prompt: str,
     user_prompt: str,
     response_schema: Mapping[str, Any],
-    timeout_sec: float,
+    timeout_sec: Optional[float] = None,
+    temperature: Optional[float] = None,
+    thinking: Any = None,
+    cancel_token: Optional[CancellationToken] = None,
 ) -> str:
-    url = f"{GEMINI_REST_API_BASE}/{urllib.parse.quote(model_id, safe='')}:generateContent"
+    """
+    Pure-stdlib Gemini REST helper with bounded TCP/TLS connect (`<= 10.0 s`), unbounded
+    LLM generation read timeout (`None`), zero hardcoded low `temperature: 0.4`, and strict
+    `part.thought == True` filtering.
+    """
+    _ = timeout_sec  # Deprecated no-op (FS-050 §3.6.3 removes arbitrary LLM compile timeouts)
+    url = f"{GEMINI_REST_API_BASE.rstrip('/')}/{urllib.parse.quote(model_id, safe='')}:generateContent"
     gen_cfg: Dict[str, Any] = {
         "responseMimeType": "application/json",
         "responseJsonSchema": dict(response_schema),
-        "temperature": 0.4,
     }
+    eff_temp = _resolve_effective_gemini_temperature(model_id, thinking, temperature)
+    if eff_temp is not None:
+        gen_cfg["temperature"] = eff_temp
+
     body_obj: Dict[str, Any] = {
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": gen_cfg,
@@ -194,31 +656,52 @@ def _call_gemini_rest_fallback(
     if system_prompt.strip():
         body_obj["systemInstruction"] = {"parts": [{"text": system_prompt}]}
 
-    req = urllib.request.Request(
+    extra_secrets = (api_key,) if api_key else ()
+    status, _, parsed_env = _stdlib_http_request(
+        "POST",
         url,
-        data=json.dumps(body_obj, ensure_ascii=False).encode("utf-8"),
         headers={
             "Content-Type": "application/json; charset=UTF-8",
             "x-goog-api-key": api_key,
         },
-        method="POST",
+        json_body=body_obj,
+        connect_timeout_sec=CONNECT_TIMEOUT_SEC,
+        read_timeout_sec=None,
+        cancel_token=cancel_token,
+        provider_id="gemini",
+        model_id=model_id,
+        provider_kind="gemini",
+        extra_secrets=extra_secrets,
     )
-    try:
-        with urllib.request.urlopen(req, timeout=max(2.0, float(timeout_sec))) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            parsed_env = json.loads(raw) if raw.strip() else {}
-            return _extract_text_from_genai_response(parsed_env)
-    except urllib.error.HTTPError as err:
-        try:
-            err_body = err.read().decode("utf-8", errors="replace") if hasattr(err, "read") else ""
-        finally:
-            try:
-                err.close()
-            except Exception:
-                pass
-        wrapped = RuntimeError(f"Gemini API HTTP {err.code}: {err_body[:600]}")
-        setattr(wrapped, "status_code", int(err.code))
-        raise wrapped from err
+    if status >= 400:
+        err_text = scrub_secrets_text(
+            json.dumps(parsed_env, ensure_ascii=False) if isinstance(parsed_env, Mapping) else str(parsed_env),
+            extra_secrets=extra_secrets,
+        )
+        wrapped = RuntimeError(f"Gemini API HTTP {status}: {err_text[:600]}")
+        setattr(wrapped, "status_code", int(status))
+        raise wrapped
+    return _extract_text_from_genai_response(parsed_env if isinstance(parsed_env, Mapping) else {})
+
+
+def _map_llm_provider_error_for_gemini(
+    exc: LLMProviderError,
+    *,
+    extra_secrets: Sequence[str] = (),
+) -> Exception:
+    from platodoom.films import FilmsError
+
+    scrubbed = scrub_secrets_text(exc.message or str(exc), extra_secrets=extra_secrets)
+    status = int(exc.status_code or 502)
+    code = str(exc.code or "GEMINI_COMPILE_FAILED")
+    if status in (401, 402, 403) or code == "PROVIDER_AUTH_ERROR":
+        f_code = (
+            "GEMINI_BILLING_OR_QUOTA_EXCEEDED"
+            if status == 402
+            else ("GEMINI_AUTH_FAILED" if status == 401 else "GEMINI_PERMISSION_DENIED")
+        )
+        return FatalGeminiAuthOrBillingError(scrubbed, status_code=status if status in (401, 402, 403) else 401, code=f_code)
+    return FilmsError(code, scrubbed, status_code=status, details=dict(exc.details or {}))
 
 
 def invoke_gemini_structured_json(
@@ -228,27 +711,40 @@ def invoke_gemini_structured_json(
     response_schema: Mapping[str, Any],
     api_key: Optional[str] = None,
     model_id: Optional[str] = None,
-    timeout_sec: float = HARD_COMPILE_TIMEOUT_SEC,
+    timeout_sec: Optional[float] = None,
+    thinking: Any = None,
+    temperature: Optional[float] = None,
+    cancel_token: Optional[CancellationToken] = None,
     config: Optional[Mapping[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
+    transport_fn: Optional[Callable[..., Tuple[int, Dict[str, str], Any]]] = None,
     genai_client_fn: Optional[Callable[..., Any]] = None,
 ) -> Tuple[Dict[str, Any], float]:
     """
-    Compiles a structured JSON prompt via the Google Gemini API (`google-genai` SDK with
-    stdlib HTTPS fallback) enforcing:
-      - `timeout_sec <= 45.0 s` hard wall-clock budget
-      - Immediate `FatalGeminiAuthOrBillingError` on missing key or HTTP `401`/`402`/`403` (`0` retries)
-      - Zero `agy` subprocesses and zero `craft-lookup` MCP probing.
+    Compiles a structured JSON prompt via Direct Google Gemini routed through the Part 1
+    universal provider layer (`platodoom/llm_providers.py`):
+      - Zero arbitrary wall-clock compile timeouts (`timeout_sec` deprecated no-op; bounded
+        `<= 10.0 s` TCP/TLS connect, unbounded LLM generation read + active `CancellationToken`).
+      - Strictly excludes `part.thought == True` from visible JSON output and omits hardcoded
+        low `temperature: 0.4` whenever thinking is active.
+      - Fails fast (`0` retries) on missing credentials, HTTP `401`/`402`/`403` auth/billing
+        (`FatalGeminiAuthOrBillingError`), `UNSUPPORTED_THINKING_EFFORT`,
+        `THINKING_PARAM_REJECTED_BY_PROVIDER`, `COMPLETION_TRUNCATED_LENGTH`, and `LLM_CANCELLED`.
     """
     from platodoom.episode_compiler import _extract_json_object_from_text
     from platodoom.films import FilmsError
 
+    _ = timeout_sec  # Deprecated no-op (FS-050 §3.6.3 removes arbitrary LLM compile timeouts)
     t0 = time.perf_counter()
-    eff_timeout = min(HARD_COMPILE_TIMEOUT_SEC, max(3.0, float(timeout_sec or HARD_COMPILE_TIMEOUT_SEC)))
-    deadline = t0 + eff_timeout
     resolved_model = resolve_compiler_model_id(model_id=model_id, config=config, env=env)
-
     resolved_key, _ = resolve_compiler_gemini_api_key(api_key=api_key, config=config, env=env)
+    extra_secrets = collect_configured_secrets(
+        config=config,
+        env=env,
+        extra_secrets=(resolved_key,) if resolved_key else (),
+    )
+    eff_temp = _resolve_effective_gemini_temperature(resolved_model, thinking, temperature)
+
     if not resolved_key and genai_client_fn is None:
         raise FatalGeminiAuthOrBillingError(
             "Gemini API key is not configured for SSH Server Mac prompt compilation. "
@@ -261,13 +757,11 @@ def invoke_gemini_structured_json(
     last_err: Optional[BaseException] = None
 
     for attempt in range(1, max_attempts + 1):
-        remaining_sec = deadline - time.perf_counter()
-        if remaining_sec <= 0.25:
-            raise FilmsError(
-                "GEMINI_COMPILE_TIMEOUT",
-                f"Gemini prompt compilation exceeded hard {eff_timeout:.1f}s timeout budget.",
-                status_code=504,
-            )
+        if cancel_token is not None:
+            try:
+                cancel_token.raise_if_cancelled(provider_id="gemini", model_id=resolved_model)
+            except LLMProviderError as c_exc:
+                raise _map_llm_provider_error_for_gemini(c_exc, extra_secrets=extra_secrets) from c_exc
 
         try:
             if genai_client_fn is not None:
@@ -277,81 +771,69 @@ def invoke_gemini_structured_json(
                     response_schema=dict(response_schema),
                     model_id=resolved_model,
                     api_key=resolved_key,
-                    timeout_sec=remaining_sec,
+                    timeout_sec=None,
                 )
                 if hasattr(injected, "models") and hasattr(injected.models, "generate_content"):
+                    sdk_cfg: Dict[str, Any] = {
+                        "system_instruction": system_prompt,
+                        "response_mime_type": "application/json",
+                        "response_json_schema": dict(response_schema),
+                    }
+                    if eff_temp is not None:
+                        sdk_cfg["temperature"] = eff_temp
                     resp = injected.models.generate_content(
                         model=resolved_model,
                         contents=user_prompt,
-                        config={
-                            "system_instruction": system_prompt,
-                            "response_mime_type": "application/json",
-                            "response_json_schema": dict(response_schema),
-                            "temperature": 0.4,
-                        },
+                        config=sdk_cfg,
                     )
                     raw_text = _extract_text_from_genai_response(resp)
                     parsed = _extract_json_object_from_text(raw_text)
-                elif isinstance(injected, dict) and "candidates" not in injected:
+                elif isinstance(injected, dict) and "candidates" not in injected and "error" not in injected:
                     parsed = copy.deepcopy(injected)
                 else:
                     raw_text = _extract_text_from_genai_response(injected)
                     parsed = _extract_json_object_from_text(raw_text)
             else:
-                try:
-                    from google import genai
-                    from google.genai import types
-
-                    has_sdk = True
-                except ImportError:
-                    has_sdk = False
-
-                default_rest_base = "https://generativelanguage.googleapis.com/v1beta/models"
-                if has_sdk and GEMINI_REST_API_BASE == default_rest_base:
-                    client = genai.Client(api_key=resolved_key, vertexai=False)
-                    timeout_ms = max(1000, int(min(HARD_COMPILE_TIMEOUT_SEC, remaining_sec) * 1000))
-                    cfg_kwargs: Dict[str, Any] = {
-                        "system_instruction": system_prompt,
-                        "response_mime_type": "application/json",
-                        "temperature": 0.4,
-                    }
-                    model_fields = getattr(types.GenerateContentConfig, "model_fields", {})
-                    if "http_options" in model_fields:
-                        cfg_kwargs["http_options"] = types.HttpOptions(timeout=timeout_ms)
-                    if "response_json_schema" in model_fields:
-                        cfg_kwargs["response_json_schema"] = dict(response_schema)
-                    else:
-                        cfg_kwargs["response_schema"] = _sanitize_schema_for_legacy_genai(response_schema)
-
-                    resp = client.models.generate_content(
-                        model=resolved_model,
-                        contents=user_prompt,
-                        config=types.GenerateContentConfig(**cfg_kwargs),
-                    )
-                    raw_text = _extract_text_from_genai_response(resp)
-                else:
-                    raw_text = _call_gemini_rest_fallback(
-                        api_key=resolved_key,
-                        model_id=resolved_model,
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt,
-                        response_schema=response_schema,
-                        timeout_sec=remaining_sec,
-                    )
-                parsed = _extract_json_object_from_text(raw_text)
+                llm_res = invoke_llm_structured_json(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    response_schema=dict(response_schema),
+                    backend="gemini",
+                    base_url=GEMINI_REST_API_BASE,
+                    model_id=resolved_model,
+                    api_key=resolved_key,
+                    thinking=thinking,
+                    temperature=eff_temp,
+                    cancel_token=cancel_token,
+                    config=config,
+                    env=env,
+                    transport_fn=transport_fn,
+                )
+                parsed = (
+                    dict(llm_res.parsed_json)
+                    if isinstance(llm_res.parsed_json, Mapping)
+                    else _extract_json_object_from_text(llm_res.content)
+                )
 
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             return parsed, elapsed_ms
 
         except FatalGeminiAuthOrBillingError:
             raise
+        except LLMProviderError as llm_exc:
+            last_err = llm_exc
+            if llm_exc.retryable and attempt < max_attempts and (cancel_token is None or not cancel_token.is_cancelled()):
+                time.sleep(0.5)
+                continue
+            raise _map_llm_provider_error_for_gemini(llm_exc, extra_secrets=extra_secrets) from llm_exc
         except Exception as exc:
             last_err = exc
             fatal_info = _classify_gemini_fatal_error(exc)
             if fatal_info is not None:
                 f_status, f_code = fatal_info
+                scrubbed = scrub_secrets_text(str(exc), extra_secrets=extra_secrets)
                 raise FatalGeminiAuthOrBillingError(
-                    f"Gemini API rejected prompt compilation (HTTP {f_status} {f_code}): {exc}",
+                    f"Gemini API rejected prompt compilation (HTTP {f_status} {f_code}): {scrubbed}",
                     status_code=f_status,
                     code=f_code,
                 ) from exc
@@ -360,21 +842,22 @@ def invoke_gemini_structured_json(
             code_val = getattr(exc, "status_code", None) or getattr(exc, "code", None)
             is_transient = code_val in (429, 500, 502, 503, 504) or any(
                 tok in msg_low
-                for tok in ("429", "503", "502", "504", "timeout", "timed out", "temporarily", "unavailable", "rate")
+                for tok in ("429", "503", "502", "504", "temporarily", "unavailable", "rate limit")
             )
-            if is_transient and attempt < max_attempts and (deadline - time.perf_counter()) > 2.5:
-                time.sleep(min(1.5, max(0.2, (deadline - time.perf_counter()) * 0.2)))
+            if is_transient and attempt < max_attempts and (cancel_token is None or not cancel_token.is_cancelled()):
+                time.sleep(0.5)
                 continue
 
             if isinstance(exc, FilmsError):
                 raise
+            scrubbed = scrub_secrets_text(str(exc), extra_secrets=extra_secrets)
             raise FilmsError(
                 "GEMINI_COMPILE_FAILED",
-                f"Gemini API prompt compilation failed on model '{resolved_model}': {exc}",
+                f"Gemini API prompt compilation failed on model '{resolved_model}': {scrubbed}",
                 status_code=502,
             ) from exc
 
-    raise RuntimeError(f"Gemini prompt compilation exhausted attempts: {last_err}")
+    raise RuntimeError(f"Gemini prompt compilation exhausted attempts: {scrub_secrets_text(str(last_err), extra_secrets=extra_secrets)}")
 
 
 # ---------------------------------------------------------------------------
@@ -575,16 +1058,28 @@ def compile_website_custom_scene_submission(
     submission: Mapping[str, Any],
     *,
     channel_id: Optional[str] = None,
-    timeout_sec: float = HARD_COMPILE_TIMEOUT_SEC,
+    timeout_sec: Optional[float] = None,
+    compiler_backend: Optional[str] = None,
+    preset: Optional[str] = None,
+    base_url: Optional[str] = None,
+    model_id: Optional[str] = None,
+    thinking: Any = None,
+    cancel_token: Optional[CancellationToken] = None,
     config: Optional[Mapping[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
+    transport_fn: Optional[Callable[..., Any]] = None,
+    subprocess_fn: Optional[Callable[..., Any]] = None,
     genai_client_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
     Compiles a Platodoom Social / Website Custom Scene submission into a schema- and asset-validated
-    1-clip MiniMax-H3 `episode.json` manifest via direct personal Gemini API (zero `agy` CLI),
-    with full FS-028/030/031/033/035 feature parity (Visual Style, `refs/styles/`, per-ref Retention
-    Analysis, 3-way Render Profile, Dialogue toggle + voice auto-lock, and discrete frame counts).
+    1-clip MiniMax-H3 `episode.json` manifest via the unified provider-agnostic LLM layer:
+      - 100% pure native MiniMax-H3 audio (`assert_pure_native_video_audio` fails fast with
+        `HTTP 400 RETIRED_VOICE_MODE` on any retired voice fields or `<Audio N>` tokens; `0` voice refs).
+      - Per-clip Realism LoRA enforcement (`realism_lora_active`: `True` on silent photorealistic
+        `realism_30step`, `False` with zero `r34l1sm` on talking clips while preserving episode-level
+        `realism_30step`).
+      - Zero arbitrary compile timeouts (`timeout_sec` deprecated no-op).
     """
     from platodoom.channels import (
         CANONICAL_CLIP_NUM_FRAMES,
@@ -592,6 +1087,7 @@ def compile_website_custom_scene_submission(
         CLIP_NUM_FRAMES,
         DEFAULT_ASPECT_RATIO,
         KNIGHTCORE_CHANNEL_ID,
+        assert_pure_native_video_audio,
         build_default_channel_manifest,
         clip_duration_for_frames,
         compute_visual_slot_layout,
@@ -599,6 +1095,7 @@ def compile_website_custom_scene_submission(
         get_channel_preferences,
         normalize_episode_level_assets,
         resolve_aspect_ratio_dimensions,
+        resolve_clip_realism_lora_active,
         resolve_effective_render_profile_for_style,
         resolve_render_profile,
         validate_channel_id,
@@ -609,12 +1106,30 @@ def compile_website_custom_scene_submission(
         validate_episode_manifest,
     )
     from platodoom.episode_compiler import compile_single_custom_clip
-    from platodoom.films import FilmsValidationError
+    from platodoom.films import FilmsError, FilmsValidationError
     from platodoom.visual_styles import resolve_visual_style
     from platodoom.watermark import extract_watermark_enabled, normalize_watermark_config
 
+    _ = timeout_sec  # Deprecated no-op (FS-050 §3.6.3 removes arbitrary LLM compile timeouts)
     if not isinstance(submission, Mapping):
         raise FilmsValidationError("INVALID_SUBMISSION", "Website submission must be a JSON object.", status_code=400)
+
+    # First gate: 100% pure native MiniMax-H3 audio (reject retired voice modes/refs/<Audio N>)
+    raw_scenario_texts = tuple(
+        str(submission.get(k) or "")
+        for k in ("scenario", "custom_scenario", "situation", "premise")
+        if submission.get(k)
+    )
+    assert_pure_native_video_audio(
+        voice_mode=submission.get("voice_mode"),
+        voice_swap=submission.get("voice_swap"),
+        voice_references=submission.get("voice_references"),
+        voice_refs=submission.get("voice_refs"),
+        voices=submission.get("voices"),
+        dialogue_track=submission.get("dialogue_track"),
+        prompt_texts=raw_scenario_texts,
+        clip_index=1,
+    )
 
     # Public + Create is strictly single-clip (zero multi-clip arrays or chaining).
     # Legacy scalar `clip_count` is ignored and locked to 1 for Spec 005 backward compatibility.
@@ -655,8 +1170,6 @@ def compile_website_custom_scene_submission(
     )
 
     visual_refs = _extract_visual_refs_from_submission(submission)
-    voice_refs_raw = submission.get("voice_references") if submission.get("voice_references") is not None else submission.get("voices")
-    voice_refs = [copy.deepcopy(dict(v)) for v in (voice_refs_raw or []) if isinstance(v, Mapping)]
 
     # Lock style refs deterministically to attribute_transfer & reference role (FS-030 & FS-036)
     for vref in visual_refs:
@@ -679,8 +1192,8 @@ def compile_website_custom_scene_submission(
                 )
             vref["retention_mode"] = "attribute_transfer"
 
-    # Pre-validate MiniMax-H3 reference caps, FS-030 retention markers, & FS-036 per-image bridging roles
-    validate_clip_reference_caps(visual_refs, voice_refs)
+    # Pre-validate MiniMax-H3 reference caps (1..9 visual, 0 voice), FS-030 retention markers, & FS-036 frame roles
+    validate_clip_reference_caps(visual_refs, ())
     visual_refs = validate_clip_frame_roles(
         visual_refs,
         visible_duration_sec=clip_duration_for_frames(num_frames),
@@ -756,7 +1269,7 @@ def compile_website_custom_scene_submission(
             rng_seed=int(rng_seed_val) if rng_seed_val is not None else None,
         )
         custom_scenario = str(drawn_seed.get("text") or "").strip()
-        validate_clip_reference_caps(visual_refs, voice_refs)
+        validate_clip_reference_caps(visual_refs, ())
         visual_refs = validate_clip_frame_roles(
             visual_refs,
             visible_duration_sec=clip_duration_for_frames(num_frames),
@@ -783,19 +1296,13 @@ def compile_website_custom_scene_submission(
     elif isinstance(raw_dialogue, str) and raw_dialogue.strip().lower() in ("off", "false", "no", "0"):
         raw_dialogue = "non_verbal_only"
 
-    requested_dialogue_mode = validate_dialogue_mode(
+    eff_dialogue_mode = validate_dialogue_mode(
         raw_dialogue
         if (raw_dialogue is not None and str(raw_dialogue).strip() != "")
-        else (
-            ch_manifest.get("dialogue_mode")
-            or prefs.get("dialogue_mode")
-            or ("dialogue_allowed" if voice_refs else "non_verbal_only")
-        ),
+        else (ch_manifest.get("dialogue_mode") or prefs.get("dialogue_mode") or "non_verbal_only"),
         field_label="dialogue_mode",
-        default=("dialogue_allowed" if voice_refs else "non_verbal_only"),
+        default="non_verbal_only",
     )
-    # FS-031 precedence: >=1 attached voice reference unconditionally enforces dialogue_allowed
-    eff_dialogue_mode = "dialogue_allowed" if len(voice_refs) >= 1 else requested_dialogue_mode
 
     music_mode = str(
         submission.get("music_mode")
@@ -804,36 +1311,105 @@ def compile_website_custom_scene_submission(
         or "external_bed_only"
     )
 
-    compiled_res = compile_single_custom_clip(
-        channel_id=cid,
-        visual_references=visual_refs,
-        voice_references=voice_refs,
-        situation=custom_scenario,
-        verbatim=False,
-        num_frames=num_frames,
-        camera_style_id=submission.get("camera_style_id"),
-        render_profile=render_profile,
-        visual_style=eff_visual_style,
-        aspect_ratio=aspect_ratio,
-        dialogue_mode=eff_dialogue_mode,
-        music_mode=music_mode,
-        clip_index=1,
-        seed=submission.get("seed"),
-        chain_from_previous=False,
-        strict_canonical_frames=True,
-        compiler_backend="gemini",
-        timeout_sec=min(HARD_COMPILE_TIMEOUT_SEC, float(timeout_sec or HARD_COMPILE_TIMEOUT_SEC)),
-        env=env,
+    spec = resolve_website_compiler_spec(
+        compiler_backend=compiler_backend,
+        preset=preset,
+        base_url=base_url,
+        model_id=model_id,
+        thinking=thinking,
         config=config,
+        env=env,
         genai_client_fn=genai_client_fn,
-        channel_manifest=ch_manifest,
     )
+    if not spec.configured:
+        if spec.missing_code == "GEMINI_API_KEY_MISSING":
+            raise FatalGeminiAuthOrBillingError(
+                spec.missing_message or "Gemini API key is not configured.",
+                status_code=401,
+                code="GEMINI_KEY_MISSING",
+            )
+        raise FilmsError(
+            spec.missing_code or "NO_LLM_COMPILER_CONFIGURED",
+            spec.missing_message or "No website LLM compiler provider is configured.",
+            status_code=503,
+        )
+
+    eff_genai_hook = genai_client_fn if spec.provider_id == "gemini" else None
+    try:
+        compiled_res = compile_single_custom_clip(
+            channel_id=cid,
+            visual_references=visual_refs,
+            voice_references=(),
+            voice_mode="native",
+            situation=custom_scenario,
+            verbatim=False,
+            num_frames=num_frames,
+            camera_style_id=submission.get("camera_style_id"),
+            render_profile=render_profile,
+            visual_style=eff_visual_style,
+            aspect_ratio=aspect_ratio,
+            dialogue_mode=eff_dialogue_mode,
+            music_mode=music_mode,
+            clip_index=1,
+            seed=submission.get("seed"),
+            chain_from_previous=False,
+            strict_canonical_frames=True,
+            compiler_backend=spec.backend,
+            preset=spec.preset_id,
+            base_url=spec.base_url,
+            model_id=spec.model_id,
+            thinking=spec.thinking,
+            cancel_token=cancel_token,
+            timeout_sec=None,
+            env=env,
+            config=config,
+            transport_fn=transport_fn,
+            subprocess_fn=subprocess_fn,
+            genai_client_fn=eff_genai_hook,
+            channel_manifest=ch_manifest,
+        )
+    except FilmsError as f_exc:
+        if spec.provider_id == "gemini" and (
+            int(getattr(f_exc, "status_code", 0) or 0) in (401, 402, 403)
+            or str(getattr(f_exc, "code", "") or "") == "PROVIDER_AUTH_ERROR"
+        ):
+            extra_secrets = collect_configured_secrets(config=config, env=env)
+            f_status = int(getattr(f_exc, "status_code", 401) or 401)
+            f_code = (
+                "GEMINI_BILLING_OR_QUOTA_EXCEEDED"
+                if f_status == 402
+                else ("GEMINI_AUTH_FAILED" if f_status == 401 else "GEMINI_PERMISSION_DENIED")
+            )
+            raise FatalGeminiAuthOrBillingError(
+                scrub_secrets_text(str(f_exc), extra_secrets=extra_secrets),
+                status_code=f_status,
+                code=f_code,
+            ) from f_exc
+        raise
+
     clip_obj = compiled_res["clip"]
     bound_refs = list(clip_obj.get("references") or [])
-    bound_voices = list(clip_obj.get("voice_references") or [])
     resolved_profile = compiled_res.get("render_profile") or render_profile
     resolved_style = compiled_res.get("visual_style") or eff_visual_style
     resolved_ref_img_size = str(compiled_res.get("ref_image_size") or "match")
+    clip_realism_active = resolve_clip_realism_lora_active(
+        resolved_profile,
+        visual_style=resolved_style,
+        dialogue_mode=eff_dialogue_mode,
+        has_spoken_dialogue=bool(clip_obj.get("spoken_dialogue")),
+        prompt_text=str(clip_obj.get("prompt") or ""),
+    )
+    clip_obj["realism_lora_active"] = clip_realism_active
+    clip_obj["voice_mode"] = "native"
+    clip_obj["voice_references"] = []
+    if not clip_realism_active and "r34l1sm" in str(clip_obj.get("prompt") or "").lower():
+        raise FilmsValidationError(
+            "FORBIDDEN_PROFILE_COMBO",
+            "Talking or non-realism clip must not contain Realism LoRA token 'r34l1sm' (FS-050 EC-17).",
+            status_code=400,
+            details={"realism_lora_active": False, "dialogue_mode": eff_dialogue_mode},
+        )
+
     final_dims = resolve_aspect_ratio_dimensions(aspect_ratio, render_profile=resolved_profile, strict=True)
     width = final_dims["width"]
     height = final_dims["height"]
@@ -855,6 +1431,9 @@ def compile_website_custom_scene_submission(
     eff_output_prefix = str(submission.get("gcs_output_prefix") or "").strip().strip("/") or None
     eff_creator_uid = normalize_creator_user_id(submission.get("creator_user_id"))
     eff_creator_handle = normalize_creator_handle(submission.get("creator_handle"))
+    compiled_tel = compiled_res.get("compiler_telemetry") if isinstance(compiled_res.get("compiler_telemetry"), Mapping) else {}
+    resolved_provider_id = str(compiled_tel.get("provider_id") or spec.provider_id or "gemini")
+    resolved_model_id = str(compiled_tel.get("model_id") or spec.model_id or "")
 
     ep_id = str(submission.get("episode_id") or submission.get("target_id") or generate_episode_id()).strip()
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -897,16 +1476,19 @@ def compile_website_custom_scene_submission(
                 "items": items_assets,
                 "sets": sets_assets,
                 "styles": styles_assets,
-                "voices": bound_voices,
+                "voices": [],
                 "music": music_asset,
             }
         ),
         "clips": [clip_obj],
         "compiler_telemetry": {
-            "backend": "gemini",
+            "backend": resolved_provider_id,
+            "provider_id": resolved_provider_id,
+            "model_id": resolved_model_id,
             "source": eff_source,
             "latency_ms": compiled_res["latency_ms"],
             "level2_enabled": True,
+            "realism_lora_active": clip_realism_active,
             "auto_seed_id": str(drawn_seed.get("id") or "") if drawn_seed else None,
             "auto_costar_filled": any(bool(r.get("auto_filled_costar")) for r in visual_refs),
         },
@@ -920,8 +1502,16 @@ def compile_website_custom_scene_submission(
     validated_ep["creator_handle"] = eff_creator_handle
     if eff_output_prefix:
         validated_ep["gcs_output_prefix"] = eff_output_prefix
+    if validated_ep.get("clips"):
+        validated_ep["clips"][0]["realism_lora_active"] = clip_realism_active
     tel_out = validated_ep.setdefault("compiler_telemetry", {})
-    tel_out["backend"] = "gemini"
+    tel_out["backend"] = resolved_provider_id
+    tel_out["provider_id"] = resolved_provider_id
+    if resolved_model_id:
+        tel_out["model_id"] = resolved_model_id
+    if compiled_tel.get("thinking_applied") is not None:
+        tel_out["thinking_applied"] = compiled_tel.get("thinking_applied")
+    tel_out["realism_lora_active"] = clip_realism_active
     tel_out["source"] = eff_source
     tel_out["auto_seed_id"] = str(drawn_seed.get("id") or "") if drawn_seed else None
     tel_out["auto_costar_filled"] = any(bool(r.get("auto_filled_costar")) for r in visual_refs)
@@ -934,17 +1524,31 @@ def compile_website_swap_submission(
     submission: Mapping[str, Any],
     *,
     channel_id: str = "character-swap",
-    timeout_sec: float = HARD_COMPILE_TIMEOUT_SEC,
+    timeout_sec: Optional[float] = None,
+    compiler_backend: Optional[str] = None,
+    preset: Optional[str] = None,
+    base_url: Optional[str] = None,
+    model_id: Optional[str] = None,
+    thinking: Any = None,
+    cancel_token: Optional[CancellationToken] = None,
     config: Optional[Mapping[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
+    transport_fn: Optional[Callable[..., Any]] = None,
+    subprocess_fn: Optional[Callable[..., Any]] = None,
     genai_client_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
     Compiles a Spec 005 Website Character Swap submission into a schema- and asset-validated
-    `swap_hero_30step` `swap_job.json` manifest via Gemini API (`execution_mode="full_swap"`,
-    `<= 15.0s` source video gate, required `target_description` mapped to `sam_config`, zero `r34l1sm`).
+    `swap_hero_30step` / `swap_turbo_8step` `swap_job.json` manifest via the unified LLM provider
+    layer (`execution_mode="full_swap"`, `<= 15.0s` source video gate, required `target_description`
+    mapped to `sam_config`, pure native audio, zero `r34l1sm`, zero arbitrary compile timeouts).
     """
-    from platodoom.channels import build_default_channel_manifest, get_channel_preferences, validate_channel_id
+    from platodoom.channels import (
+        assert_pure_native_video_audio,
+        build_default_channel_manifest,
+        get_channel_preferences,
+        validate_channel_id,
+    )
     from platodoom.character_swap import (
         CHARACTER_SWAP_CHANNEL_ID,
         compile_character_swap_prompt,
@@ -954,11 +1558,28 @@ def compile_website_swap_submission(
         resolve_character_swap_profile,
         validate_swap_job_manifest,
     )
-    from platodoom.films import FilmsValidationError
+    from platodoom.films import FilmsError, FilmsValidationError
     from platodoom.watermark import extract_watermark_enabled, normalize_watermark_config
 
+    _ = timeout_sec  # Deprecated no-op (FS-050 §3.6.3 removes arbitrary LLM compile timeouts)
     if not isinstance(submission, Mapping):
         raise FilmsValidationError("INVALID_SUBMISSION", "Website swap submission must be a JSON object.", status_code=400)
+
+    # First gate: reject retired video voice fields / <Audio N> tokens
+    raw_swap_texts = tuple(
+        str(submission.get(k) or "")
+        for k in ("instruction", "raw_instruction", "target_description", "sam_target")
+        if submission.get(k)
+    )
+    assert_pure_native_video_audio(
+        voice_mode=submission.get("voice_mode"),
+        voice_swap=submission.get("voice_swap"),
+        voice_references=submission.get("voice_references"),
+        voice_refs=submission.get("voice_refs"),
+        voices=submission.get("voices"),
+        dialogue_track=submission.get("dialogue_track"),
+        prompt_texts=raw_swap_texts,
+    )
 
     cid = validate_channel_id(str(channel_id or submission.get("channel_id") or CHARACTER_SWAP_CHANNEL_ID))
     gcs = store._gcs()
@@ -1067,21 +1688,71 @@ def compile_website_swap_submission(
         or f"Replace the {target_desc} in <Video 1> with the character in <Picture 1> while preserving the scene, lighting, and performance."
     ).strip()
 
-    compiled_prompt_res = compile_character_swap_prompt(
-        {
-            "instruction": user_instruction,
-            "swap_style": swap_style,
-            "prompt_refiner_enabled": True,
-            "backend": "gemini",
-            "sam_target": target_desc,
-            "source_video": source_video_dict,
-            "character_image": raw_char,
-        },
-        env=env,
+    spec = resolve_website_compiler_spec(
+        compiler_backend=compiler_backend,
+        preset=preset,
+        base_url=base_url,
+        model_id=model_id,
+        thinking=thinking,
         config=config,
-        timeout_sec=min(HARD_COMPILE_TIMEOUT_SEC, float(timeout_sec or HARD_COMPILE_TIMEOUT_SEC)),
+        env=env,
         genai_client_fn=genai_client_fn,
     )
+    if not spec.configured:
+        if spec.missing_code == "GEMINI_API_KEY_MISSING":
+            raise FatalGeminiAuthOrBillingError(
+                spec.missing_message or "Gemini API key is not configured.",
+                status_code=401,
+                code="GEMINI_KEY_MISSING",
+            )
+        raise FilmsError(
+            spec.missing_code or "NO_LLM_COMPILER_CONFIGURED",
+            spec.missing_message or "No website LLM compiler provider is configured.",
+            status_code=503,
+        )
+
+    eff_genai_hook = genai_client_fn if spec.provider_id == "gemini" else None
+    try:
+        compiled_prompt_res = compile_character_swap_prompt(
+            {
+                "instruction": user_instruction,
+                "swap_style": swap_style,
+                "prompt_refiner_enabled": True,
+                "backend": spec.backend,
+                "sam_target": target_desc,
+                "source_video": source_video_dict,
+                "character_image": raw_char,
+            },
+            env=env,
+            config=config,
+            preset=spec.preset_id,
+            base_url=spec.base_url,
+            model_id=spec.model_id,
+            thinking=spec.thinking,
+            cancel_token=cancel_token,
+            timeout_sec=None,
+            transport_fn=transport_fn,
+            subprocess_fn=subprocess_fn,
+            genai_client_fn=eff_genai_hook,
+        )
+    except FilmsError as f_exc:
+        if spec.provider_id == "gemini" and (
+            int(getattr(f_exc, "status_code", 0) or 0) in (401, 402, 403)
+            or str(getattr(f_exc, "code", "") or "") == "PROVIDER_AUTH_ERROR"
+        ):
+            extra_secrets = collect_configured_secrets(config=config, env=env)
+            f_status = int(getattr(f_exc, "status_code", 401) or 401)
+            f_code = (
+                "GEMINI_BILLING_OR_QUOTA_EXCEEDED"
+                if f_status == 402
+                else ("GEMINI_AUTH_FAILED" if f_status == 401 else "GEMINI_PERMISSION_DENIED")
+            )
+            raise FatalGeminiAuthOrBillingError(
+                scrub_secrets_text(str(f_exc), extra_secrets=extra_secrets),
+                status_code=f_status,
+                code=f_code,
+            ) from f_exc
+        raise
 
     ch_wm_default = extract_watermark_enabled(ch_manifest, default_enabled=bool(prefs.get("watermark_enabled", True)))
     wm_cfg = normalize_watermark_config(
@@ -1100,6 +1771,8 @@ def compile_website_swap_submission(
     eff_output_prefix = str(submission.get("gcs_output_prefix") or "").strip().strip("/") or None
     eff_creator_uid = normalize_creator_user_id(submission.get("creator_user_id"))
     eff_creator_handle = normalize_creator_handle(submission.get("creator_handle"))
+    swap_llm_tel = compiled_prompt_res.get("llm_telemetry") if isinstance(compiled_prompt_res.get("llm_telemetry"), Mapping) else {}
+    resolved_provider_id = str(swap_llm_tel.get("provider_id") or spec.provider_id or "gemini")
 
     raw_manifest: Dict[str, Any] = {
         "schema_version": 1,
@@ -1120,7 +1793,7 @@ def compile_website_swap_submission(
         "prompt_mode": "refined",
         "raw_instruction": user_instruction,
         "prompt": compiled_prompt_res["compiled_prompt"],
-        "compiler_backend": "gemini",
+        "compiler_backend": resolved_provider_id,
         "sam_config": sam_config,
         "trim_config": {"start_sec": 0.0, "duration_sec": 0.0},
         "resolution_cap": "768",
@@ -1133,7 +1806,9 @@ def compile_website_swap_submission(
 
     validated_swap = validate_swap_job_manifest(raw_manifest, channel_id=cid, gcs_bucket=bucket)
     validated_swap["source"] = eff_source
-    validated_swap["compiler_backend"] = "gemini"
+    validated_swap["compiler_backend"] = resolved_provider_id
+    if swap_llm_tel:
+        validated_swap["llm_telemetry"] = dict(swap_llm_tel)
     validated_swap["creator_user_id"] = eff_creator_uid
     validated_swap["creator_handle"] = eff_creator_handle
     if eff_output_prefix:
@@ -1265,29 +1940,30 @@ def sweep_pending_compile_jobs(
     store: Any,
     *,
     lock_dir: Optional[Path | str] = None,
-    timeout_per_job_sec: float = HARD_COMPILE_TIMEOUT_SEC,
+    timeout_per_job_sec: Optional[float] = None,
     config: Optional[Mapping[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
+    transport_fn: Optional[Callable[..., Any]] = None,
+    subprocess_fn: Optional[Callable[..., Any]] = None,
     genai_client_fn: Optional[Callable[..., Any]] = None,
     queue_scope: str = "all",
 ) -> Dict[str, Any]:
     """
-    Sweeps all `PENDING_COMPILE` website & Platodoom Social submissions across
-    `platodoomsocial/queue/`, `queue/episodes/`, and `queue/swap/`, compiling via Gemini API
-    on the SSH Server Mac, validating manifests & GCS assets, and transitioning valid jobs to `QUEUED`.
-
-    Fail-Fast Circuit Breaker (`FatalGeminiAuthOrBillingError` `401`/`402`/`403`):
-      Immediately aborts remaining Gemini calls in this sweep and returns `ok=False` with
-      `fatal_gemini_error` populated so `batch_orchestrator` logs the auth error and STILL
-      proceeds to inspect/launch already-compiled `QUEUED` GPU jobs!
+    Compatibility helper sweeping `PENDING_COMPILE` submissions across `platodoomsocial/queue/`,
+    `queue/episodes/`, and `queue/swap/` with per-job non-blocking `fcntl.flock` locks and zero
+    arbitrary compile timeouts. (In FS-050 Part 7, `platodoom/web_api.py` is the sole runtime
+    owner of website compilation and startup orphan reconciliation; `batch_orchestrator.py`
+    never calls this function.)
     """
     from platodoom.batch_queue import _list_and_partition_summaries
     from platodoom.films import FilmsError, FilmsValidationError
     from platodoom.gcs_storage import write_social_metadata_json
 
+    _ = timeout_per_job_sec  # Deprecated no-op (FS-050 §3.6.3 removes arbitrary compile timeouts)
     t0 = time.perf_counter()
     gcs = store._gcs()
     eff_env_dict = dict(env) if env is not None else dict(os.environ)
+    extra_secrets = collect_configured_secrets(config=config, env=eff_env_dict)
     eff_lock_dir = (
         Path(lock_dir).expanduser().resolve()
         if lock_dir is not None
@@ -1363,9 +2039,11 @@ def sweep_pending_compile_jobs(
                         store,
                         sub_payload,
                         channel_id=doc["channel_id"],
-                        timeout_sec=min(HARD_COMPILE_TIMEOUT_SEC, float(timeout_per_job_sec or HARD_COMPILE_TIMEOUT_SEC)),
+                        timeout_sec=None,
                         config=config,
                         env=eff_env_dict,
+                        transport_fn=transport_fn,
+                        subprocess_fn=subprocess_fn,
                         genai_client_fn=genai_client_fn,
                     )
                 else:
@@ -1373,9 +2051,11 @@ def sweep_pending_compile_jobs(
                         store,
                         sub_payload,
                         channel_id=doc["channel_id"],
-                        timeout_sec=min(HARD_COMPILE_TIMEOUT_SEC, float(timeout_per_job_sec or HARD_COMPILE_TIMEOUT_SEC)),
+                        timeout_sec=None,
                         config=config,
                         env=eff_env_dict,
+                        transport_fn=transport_fn,
+                        subprocess_fn=subprocess_fn,
                         genai_client_fn=genai_client_fn,
                     )
 
@@ -1392,36 +2072,39 @@ def sweep_pending_compile_jobs(
             except JobCancelledError:
                 continue
             except FatalGeminiAuthOrBillingError as fexc:
+                safe_msg = scrub_secrets_text(str(fexc), extra_secrets=extra_secrets)
                 _record_pending_compile_diagnostic(
                     gcs,
                     obj_path,
                     error_code=fexc.code,
-                    message=str(fexc),
+                    message=safe_msg,
                     retryable=True,
                 )
                 fatal_gemini_error = {
                     "code": fexc.code,
                     "status_code": fexc.status_code,
-                    "message": str(fexc),
+                    "message": safe_msg,
                     "batch_job_id": jid,
                 }
-                # Fail fast: abort remaining Gemini calls immediately without stalling already-QUEUED GPU jobs!
+                # Fail fast: abort remaining calls immediately without stalling already-QUEUED GPU jobs!
                 break
             except FilmsValidationError as vexc:
                 err_code = str(getattr(vexc, "code", None) or "INVALID_SUBMISSION")
+                safe_msg = scrub_secrets_text(str(vexc), extra_secrets=extra_secrets)
                 fail_or_requeue_batch_job(
                     gcs,
                     obj_path,
                     lease_token=None,
                     error_code=err_code,
-                    message=str(vexc),
+                    message=safe_msg,
                     stage="pending_compile",
                     retryable=False,
                 )
                 _sync_social_meta_status(doc, "failed")
-                failed_jobs.append({"batch_job_id": jid, "queue_kind": qkind, "error_code": err_code, "message": str(vexc)})
+                failed_jobs.append({"batch_job_id": jid, "queue_kind": qkind, "error_code": err_code, "message": safe_msg})
             except FilmsError as f_err:
                 err_code = str(getattr(f_err, "code", None) or "GEMINI_COMPILE_FAILED")
+                safe_msg = scrub_secrets_text(str(f_err), extra_secrets=extra_secrets)
                 is_structural = int(getattr(f_err, "status_code", 500) or 500) in (400, 404, 422)
                 if is_structural:
                     fail_or_requeue_batch_job(
@@ -1429,34 +2112,35 @@ def sweep_pending_compile_jobs(
                         obj_path,
                         lease_token=None,
                         error_code=err_code,
-                        message=str(f_err),
+                        message=safe_msg,
                         stage="pending_compile",
                         retryable=False,
                     )
                     _sync_social_meta_status(doc, "failed")
-                    failed_jobs.append({"batch_job_id": jid, "queue_kind": qkind, "error_code": err_code, "message": str(f_err)})
+                    failed_jobs.append({"batch_job_id": jid, "queue_kind": qkind, "error_code": err_code, "message": safe_msg})
                 else:
                     _record_pending_compile_diagnostic(
                         gcs,
                         obj_path,
                         error_code=err_code,
-                        message=str(f_err),
+                        message=safe_msg,
                         retryable=True,
                     )
-                    failed_jobs.append({"batch_job_id": jid, "queue_kind": qkind, "error_code": err_code, "message": str(f_err), "transient": True})
+                    failed_jobs.append({"batch_job_id": jid, "queue_kind": qkind, "error_code": err_code, "message": safe_msg, "transient": True})
             except Exception as exc:
                 err_code = "COMPILE_UNEXPECTED_ERROR"
+                safe_msg = scrub_secrets_text(str(exc), extra_secrets=extra_secrets)
                 fail_or_requeue_batch_job(
                     gcs,
                     obj_path,
                     lease_token=None,
                     error_code=err_code,
-                    message=str(exc),
+                    message=safe_msg,
                     stage="pending_compile",
                     retryable=False,
                 )
                 _sync_social_meta_status(doc, "failed")
-                failed_jobs.append({"batch_job_id": jid, "queue_kind": qkind, "error_code": err_code, "message": str(exc)})
+                failed_jobs.append({"batch_job_id": jid, "queue_kind": qkind, "error_code": err_code, "message": safe_msg})
         finally:
             _release_compile_lock(lock_fd)
 

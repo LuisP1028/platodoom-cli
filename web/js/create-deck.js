@@ -3,7 +3,7 @@
  *
  * Implements:
  *   - Immediate backend health check + fail-fast offline notice (browsing remains unaffected)
- *   - Custom Scene (1 clip, realism_30step, 9:16 default / 16:9 rocker, <=9 visual, <=3 voice <=15.0s, <=12 total)
+ *   - Custom Scene (1 clip, realism_30step, 9:16 default / 16:9 rocker, 1..9 visual refs, pure native MiniMax-H3 audio)
  *   - Character Swap (strictly 1 character, starter content, <=15.0s client <500ms video pre-check, required target prompt, swap_hero_30step)
  *   - Curved CRT Selfie Ortho preview / APPROVE / RETRY workflow (<=25 MiB PNG/JPG/WebP)
  *   - Live Queue Telemetry Card with polling + direct "WATCH VIDEO" button once COMPLETED
@@ -178,7 +178,6 @@ export class CreateDeckController {
       all_assets: [],
       sets: [],
       styles: [],
-      voices: [],
       music: [],
       videos: [],
       visualStylePresets: [...DEFAULT_STYLE_PRESETS],
@@ -187,12 +186,11 @@ export class CreateDeckController {
     this.libraryLoaded = false;
     this.libraryLoading = false;
 
-    this.sceneTab = 'people'; // 'people' | 'items' | 'sets' | 'styles' | 'voices' | 'music'
+    this.sceneTab = 'people'; // 'people' | 'items' | 'sets' | 'styles' | 'music'
     this.swapTab = 'character'; // 'character' | 'video'
 
     this.sceneDraft = {
       visualRefs: [], // max 9 (includes refs/styles/)
-      voiceRefs: [], // max 3, combined <= 15.0s (+0.25s)
       musicRef: null,
       stylePreset: 'photorealistic', // 'photorealistic' | 'low_poly_ps2' | 'claymation' | 'custom'
       customStyleText: '',
@@ -513,7 +511,6 @@ export class CreateDeckController {
       styles: Array.isArray(res?.styles)
         ? res.styles.map((s) => ({ ...s, kind: 'style', category: 'styles', locked_retention_mode: 'attribute_transfer' }))
         : [],
-      voices: Array.isArray(res?.voices) ? res.voices : [],
       music: Array.isArray(res?.music) ? res.music : [],
       videos: Array.isArray(res?.videos) ? res.videos : [],
       visualStylePresets: presetsFromApi,
@@ -551,22 +548,25 @@ export class CreateDeckController {
     return preset;
   }
 
-  _isDialogueLockedByVoice() {
-    return this.sceneDraft.voiceRefs.length >= 1;
-  }
-
   _effectiveDialogueMode() {
-    return this._isDialogueLockedByVoice() || this.sceneDraft.dialogueEnabled
-      ? 'dialogue_allowed'
-      : 'non_verbal_only';
+    return this.sceneDraft.dialogueEnabled ? 'dialogue_allowed' : 'non_verbal_only';
   }
 
   _isOnline() {
     return Boolean(this.store.getState().backendHealth?.online);
   }
 
-  _voiceTotalSec() {
-    return this.sceneDraft.voiceRefs.reduce((sum, v) => sum + (Number(v.duration_sec) || 0), 0);
+  _maxVisualRefsCap() {
+    const configured = Number(this.config.maxVisualRefs);
+    return Number.isFinite(configured) && configured > 0 ? Math.min(9, configured) : 9;
+  }
+
+  _realismLockHintText(isStylized) {
+    if (isStylized) return 'STYLIZED: REALISM LORA OFF';
+    if (this.sceneDraft.renderProfile === 'realism_30step' && this.sceneDraft.dialogueEnabled) {
+      return 'TALKING CLIP: REALISM LORA OFF';
+    }
+    return 'ALL 3 PROFILES READY';
   }
 
   _flashCapWarn(msg) {
@@ -590,14 +590,9 @@ export class CreateDeckController {
       this.render();
       return;
     }
-    const maxVis = this.config.maxVisualRefs || 9;
-    const maxTotal = this.config.maxCombinedRefs || 12;
+    const maxVis = this._maxVisualRefsCap();
     if (this.sceneDraft.visualRefs.length >= maxVis) {
       this._flashCapWarn(`MAX ${maxVis} VISUAL REFERENCES REACHED`);
-      return;
-    }
-    if (this.sceneDraft.visualRefs.length + this.sceneDraft.voiceRefs.length >= maxTotal) {
-      this._flashCapWarn(`MAX ${maxTotal} COMBINED REFERENCES REACHED`);
       return;
     }
     const effKind = isStyleReferenceItem(item) ? 'style' : (item.kind || kind || 'person');
@@ -613,40 +608,6 @@ export class CreateDeckController {
       _middleTimeTouched: false,
     });
     this._reconcileRenderProfileForStyle();
-    this.inlineAlert = '';
-    this.render();
-  }
-
-  _toggleVoiceRef(item) {
-    const idx = this.sceneDraft.voiceRefs.findIndex((r) => r.object_path === item.object_path);
-    if (idx >= 0) {
-      this.sceneDraft.voiceRefs.splice(idx, 1);
-      this.inlineAlert = '';
-      this.render();
-      return;
-    }
-    const maxVoices = this.config.maxVoiceRefs || 3;
-    const maxTotal = this.config.maxCombinedRefs || 12;
-    const maxDur = (this.config.maxVoiceDurationSec || 15.0) + (this.config.voiceDurationToleranceSec || 0.25);
-    const nextDur = this._voiceTotalSec() + (Number(item.duration_sec) || 0);
-
-    if (this.sceneDraft.voiceRefs.length >= maxVoices) {
-      this._flashCapWarn(`MAX ${maxVoices} VOICE REFERENCES REACHED`);
-      return;
-    }
-    if (nextDur > maxDur) {
-      this._flashCapWarn(`COMBINED VOICE AUDIO EXCEEDS 15.0S (${nextDur.toFixed(1)}S)`);
-      return;
-    }
-    if (this.sceneDraft.visualRefs.length + this.sceneDraft.voiceRefs.length >= maxTotal) {
-      this._flashCapWarn(`MAX ${maxTotal} COMBINED REFERENCES REACHED`);
-      return;
-    }
-    this.sceneDraft.voiceRefs.push({
-      ...item,
-      kind: 'voice',
-      label: item.label || stripExt(item.name),
-    });
     this.inlineAlert = '';
     this.render();
   }
@@ -911,8 +872,7 @@ export class CreateDeckController {
     if (this.mode === 'scene') {
       return (
         this.sceneDraft.visualRefs.length >= 1 &&
-        this.sceneDraft.visualRefs.length <= (this.config.maxVisualRefs || 9) &&
-        this.sceneDraft.voiceRefs.length <= (this.config.maxVoiceRefs || 3)
+        this.sceneDraft.visualRefs.length <= this._maxVisualRefsCap()
       );
     }
     return Boolean(
@@ -988,7 +948,6 @@ export class CreateDeckController {
         const res = await this.apiClient.submitCustomScene({
           channel_id: this.selectedChannelId || 'knightcore',
           visual_refs: this.sceneDraft.visualRefs,
-          voice_refs: this.sceneDraft.voiceRefs,
           music_ref: this.sceneDraft.musicRef,
           scenario: this.sceneDraft.scenario,
           aspect_ratio: this.aspectRatio,
@@ -1055,20 +1014,27 @@ export class CreateDeckController {
     this.stopAudioAudition();
     this._stopJobPolling();
     const defaultRp = this.mode === 'swap' ? this.swapDraft.renderProfile : this.sceneDraft.renderProfile;
+    const initState = String(res.state || 'PENDING_COMPILE').toUpperCase();
+    const defaultLabel =
+      initState === 'PENDING_COMPILE'
+        ? 'Preparing Prompt'
+        : res.queue_position
+          ? `Queued — #${res.queue_position} in line`
+          : 'Queued';
     this.activeJob = {
       batch_job_id: res.batch_job_id,
       episode_id: res.episode_id || res.job?.target_id || '',
       queue_kind: res.queue_kind || (this.mode === 'swap' ? 'swap' : 'episodes'),
       render_profile_id: res.job?.render_profile_id || defaultRp,
-      state: res.state || 'QUEUED',
-      status_label: res.status_label || (res.queue_position ? `Queued — #${res.queue_position} in line` : 'Queued'),
+      state: initState,
+      status_label: res.status_label || defaultLabel,
       queue_position: res.queue_position ?? null,
       queued_ahead: res.queued_ahead ?? null,
       outputs: res.outputs || null,
       error: res.error || null,
     };
-    this.pollDelayMs = 4000;
-    this.onToast('JOB SUBMITTED TO FIFO QUEUE');
+    this.pollDelayMs = initState === 'PENDING_COMPILE' ? 1500 : 4000;
+    this.onToast(initState === 'PENDING_COMPILE' ? 'PREPARING PROMPT...' : 'JOB SUBMITTED TO FIFO QUEUE');
     this.render();
     this._schedulePoll();
   }
@@ -1080,11 +1046,13 @@ export class CreateDeckController {
 
     this.pollTimer = setTimeout(async () => {
       if (!this.activeJob) return;
+      const prevState = String(this.activeJob.state || '').toUpperCase();
       try {
         const res = await this.apiClient.pollJobStatus(this.activeJob.batch_job_id);
+        const nextState = String(res.state || this.activeJob.state || 'PENDING_COMPILE').toUpperCase();
         this.activeJob = {
           ...this.activeJob,
-          state: res.state || this.activeJob.state,
+          state: nextState,
           status_label: res.status_label || this.activeJob.status_label,
           queue_position: res.queue_position ?? this.activeJob.queue_position,
           queued_ahead: res.queued_ahead ?? this.activeJob.queued_ahead,
@@ -1092,18 +1060,30 @@ export class CreateDeckController {
           error: res.error || null,
         };
         this.render();
-        if (this.activeJob.state === 'COMPLETED') {
+        if (nextState === 'COMPLETED') {
+          Promise.resolve(this.onAuthRefresh()).catch(() => {});
           this.onToast('YOUR VIDEO IS LIVE IN FEED!');
           return;
         }
-        if (this.activeJob.state === 'FAILED' || this.activeJob.state === 'CANCELLED') {
+        if (nextState === 'FAILED' || nextState === 'CANCELLED') {
+          Promise.resolve(this.onAuthRefresh()).catch(() => {});
           this.onToast('JOB FAILED — SEE DETAILS', true);
+          return;
+        }
+        if (prevState === 'PENDING_COMPILE' && nextState !== 'PENDING_COMPILE') {
+          this.pollDelayMs = 4000;
+          this._schedulePoll();
           return;
         }
       } catch {
         // Keep polling with backoff on transient network hiccup
       }
-      this.pollDelayMs = Math.min(12000, Math.round(this.pollDelayMs * 1.25));
+      const curState = String(this.activeJob?.state || '').toUpperCase();
+      if (curState === 'PENDING_COMPILE') {
+        this.pollDelayMs = Math.min(3000, Math.round(this.pollDelayMs * 1.25));
+      } else {
+        this.pollDelayMs = Math.min(12000, Math.round(Math.max(4000, this.pollDelayMs * 1.25)));
+      }
       this._schedulePoll();
     }, this.pollDelayMs);
   }
@@ -1121,11 +1101,13 @@ export class CreateDeckController {
 
   _renderQueueCard() {
     const job = this.activeJob;
-    const state = String(job.state || 'QUEUED').toUpperCase();
+    const state = String(job.state || 'PENDING_COMPILE').toUpperCase();
     const isComplete = state === 'COMPLETED';
     const isFailed = state === 'FAILED' || state === 'CANCELLED';
 
     // Truthful 4-stage lifecycle: Preparing Prompt (0) -> Queued (1) -> Booting/Rendering (2) -> Live in Feed (3)
+    const errStage = String(job.error?.stage || '').toLowerCase();
+    const failedStageIndex = errStage === 'compiling' || errStage === 'pending_compile' ? 0 : 2;
     const stageIndex =
       state === 'PENDING_COMPILE'
         ? 0
@@ -1135,7 +1117,9 @@ export class CreateDeckController {
             ? 2
             : isComplete
               ? 3
-              : 0;
+              : isFailed
+                ? failedStageIndex
+                : 0;
 
     const rpId = String(job.render_profile_id || '').toLowerCase();
     const rpDisplay =
@@ -1144,7 +1128,7 @@ export class CreateDeckController {
       (job.queue_kind === 'swap' ? '30-STEP HERO' : '30-STEP REALISM');
 
     const steps = [
-      { label: 'PREPARING PROMPT (GEMINI API)' },
+      { label: 'PREPARING PROMPT' },
       { label: job.queue_position ? `QUEUED — #${job.queue_position} IN LINE` : 'QUEUED IN FIFO BATCH' },
       { label: state === 'CLAIMED' ? 'BOOTING RENDERER (COLAB GPU)' : `RENDERING (${rpDisplay})` },
       { label: 'LIVE IN FEED!' },
@@ -1231,13 +1215,12 @@ export class CreateDeckController {
 
     this._reconcileRenderProfileForStyle();
     const visCount = this.sceneDraft.visualRefs.length;
-    const voiceCount = this.sceneDraft.voiceRefs.length;
-    const voiceSec = this._voiceTotalSec();
+    const audioLabel = this.sceneDraft.dialogueEnabled ? 'AUDIO: DIALOGUE' : 'AUDIO: NATIVE SFX';
     const sceneProfileShort = SCENE_PROFILE_LABELS[this.sceneDraft.renderProfile] || '30-STEP REALISM';
     const swapProfileShort = SWAP_PROFILE_LABELS[this.swapDraft.renderProfile] || '30-STEP HERO';
     const capText =
       this.mode === 'scene'
-        ? `<span>VISUAL [${pad2(visCount)}/09]</span><span>VOICES [${voiceCount}/3${voiceCount > 0 ? ` · ${voiceSec.toFixed(1)}S` : ''}]</span><span>${escapeHtml(sceneProfileShort)} · ${this.sceneDraft.numFrames}F</span>`
+        ? `<span>VISUAL [${pad2(visCount)}/09]</span><span>${audioLabel}</span><span>${escapeHtml(sceneProfileShort)} · ${this.sceneDraft.numFrames}F</span>`
         : `<span>CHAR [${this.swapDraft.character ? '1' : '0'}/1]</span><span>VID &lt;=15S</span><span>${escapeHtml(swapProfileShort)}</span>`;
 
     const promptPlaceholder =
@@ -1496,8 +1479,7 @@ export class CreateDeckController {
 
   _renderSceneProductionControlsHtml(online) {
     const isStylized = this._isSceneStylized();
-    const voiceLocked = this._isDialogueLockedByVoice();
-    const dialogueOn = voiceLocked || this.sceneDraft.dialogueEnabled;
+    const dialogueOn = Boolean(this.sceneDraft.dialogueEnabled);
     const presets = this.library.visualStylePresets || DEFAULT_STYLE_PRESETS;
     const frameOpts = this.library.frameOptions || DEFAULT_FRAME_OPTIONS;
 
@@ -1532,9 +1514,9 @@ export class CreateDeckController {
         <div class="prod-profile-block">
           <div class="prod-sub-header">
             <span class="prod-field-label">RENDER PROFILE</span>
-            <span class="prod-lock-hint" id="create-realism-lock-hint">${
-              isStylized ? 'STYLIZED: REALISM LORA OFF' : 'ALL 3 PROFILES READY'
-            }</span>
+            <span class="prod-lock-hint" id="create-realism-lock-hint">${escapeHtml(
+              this._realismLockHintText(isStylized)
+            )}</span>
           </div>
           <div class="prod-profile-seg" role="group" aria-label="Render profile">
             <button
@@ -1544,7 +1526,7 @@ export class CreateDeckController {
               data-profile="realism_30step"
               aria-pressed="${String(this.sceneDraft.renderProfile === 'realism_30step')}"
               ${!online || isStylized ? 'disabled' : ''}
-              title="${isStylized ? '30-Step Realism is locked out while a Visual Style or Style Reference is active' : '30-Step Realism (Realism LoRA)'}"
+              title="${isStylized ? '30-Step Realism is locked out while a Visual Style or Style Reference is active' : '30-Step Realism (Realism LoRA on silent clips; bypassed on talking clips)'}"
             >
               30-STEP REALISM
             </button>
@@ -1578,14 +1560,14 @@ export class CreateDeckController {
             type="button"
             role="switch"
             id="create-dialogue-toggle"
-            class="prod-toggle-btn ${dialogueOn ? 'is-on' : ''} ${voiceLocked ? 'is-voice-locked' : ''}"
+            class="prod-toggle-btn ${dialogueOn ? 'is-on' : ''}"
             data-action="toggle-dialogue"
             aria-checked="${String(dialogueOn)}"
-            ${!online || voiceLocked ? 'disabled' : ''}
-            title="${voiceLocked ? 'Dialogue is automatically locked ON while a voice reference is attached' : 'Toggle spoken dialogue conditioning'}"
+            ${online ? '' : 'disabled'}
+            title="Toggle pure native MiniMax-H3 spoken dialogue conditioning"
           >
             <span class="prod-toggle-led" aria-hidden="true"></span>
-            <span>${voiceLocked ? 'DIALOGUE: ON (VOICE LOCKED)' : dialogueOn ? 'DIALOGUE: ON' : 'DIALOGUE: OFF'}</span>
+            <span>${dialogueOn ? 'DIALOGUE: ON' : 'DIALOGUE: OFF'}</span>
           </button>
 
           <div class="prod-frames-wrap">
@@ -1650,7 +1632,6 @@ export class CreateDeckController {
     if (this.mode === 'scene') {
       const hasAny =
         this.sceneDraft.visualRefs.length > 0 ||
-        this.sceneDraft.voiceRefs.length > 0 ||
         Boolean(this.sceneDraft.musicRef);
       if (!hasAny) return '';
 
@@ -1719,18 +1700,6 @@ export class CreateDeckController {
         })
         .join('');
 
-      const voiceChipsHtml = this.sceneDraft.voiceRefs
-        .map((r) => {
-          const label = stripExt(r.label || r.name);
-          return `
-            <div class="selected-chip is-voice-chip" data-chip-kind="voice">
-              <span class="selected-chip-name">MIC:${escapeHtml(label)}</span>
-              <button type="button" class="selected-chip-remove" data-action="remove-chip" data-chip-type="voice" data-path="${escapeHtml(r.object_path)}" aria-label="Remove voice ${escapeHtml(label)}" title="Remove">×</button>
-            </div>
-          `;
-        })
-        .join('');
-
       const musicChipHtml = this.sceneDraft.musicRef
         ? `
           <div class="selected-chip is-music-chip" data-chip-kind="music">
@@ -1743,7 +1712,6 @@ export class CreateDeckController {
       return `
         <div class="selected-chips-bar">
           ${visualChipsHtml}
-          ${voiceChipsHtml}
           ${musicChipHtml}
         </div>
       `;
@@ -1782,7 +1750,6 @@ export class CreateDeckController {
         { id: 'items', label: 'ITEMS' },
         { id: 'sets', label: 'SETS' },
         { id: 'styles', label: 'STYLES' },
-        { id: 'voices', label: 'VOICES' },
         { id: 'music', label: 'MUSIC' },
       ];
       return tabs
@@ -1897,9 +1864,7 @@ export class CreateDeckController {
     }
 
     // Custom Scene tabs
-    const visualAtCap =
-      this.sceneDraft.visualRefs.length >= (this.config.maxVisualRefs || 9) ||
-      this.sceneDraft.visualRefs.length + this.sceneDraft.voiceRefs.length >= (this.config.maxCombinedRefs || 12);
+    const visualAtCap = this.sceneDraft.visualRefs.length >= this._maxVisualRefsCap();
 
     if (this.sceneTab === 'people' || this.sceneTab === 'items' || this.sceneTab === 'sets' || this.sceneTab === 'styles') {
       const items =
@@ -1963,28 +1928,15 @@ export class CreateDeckController {
       return uploadTile + tiles;
     }
 
-    // Audio tabs (VOICES / MUSIC)
-    const audioItems = this.sceneTab === 'voices' ? this.library.voices : this.library.music;
+    // Music bed tab (pure native MiniMax-H3 audio — zero video voice refs)
+    const audioItems = this.library.music;
     if (audioItems.length === 0) {
-      return `<div class="ref-tray-empty">NO ${escapeHtml(this.sceneTab.toUpperCase())} TRACKS AVAILABLE</div>`;
+      return `<div class="ref-tray-empty">NO MUSIC TRACKS AVAILABLE</div>`;
     }
-
-    const maxVoices = this.config.maxVoiceRefs || 3;
-    const maxDur = (this.config.maxVoiceDurationSec || 15.0) + (this.config.voiceDurationToleranceSec || 0.25);
-    const curDur = this._voiceTotalSec();
 
     return audioItems
       .map((item) => {
-        const isVoice = this.sceneTab === 'voices';
-        const selected = isVoice
-          ? this.sceneDraft.voiceRefs.some((r) => r.object_path === item.object_path)
-          : this.sceneDraft.musicRef?.object_path === item.object_path;
-        const disabled =
-          isVoice &&
-          !selected &&
-          (this.sceneDraft.voiceRefs.length >= maxVoices ||
-            curDur + (Number(item.duration_sec) || 0) > maxDur ||
-            this.sceneDraft.visualRefs.length + this.sceneDraft.voiceRefs.length >= (this.config.maxCombinedRefs || 12));
+        const selected = this.sceneDraft.musicRef?.object_path === item.object_path;
         const playing = this.auditionPlayingPath === item.object_path;
         const durLabel = formatSec(item.duration_sec);
 
@@ -1992,8 +1944,8 @@ export class CreateDeckController {
           <div
             role="button"
             tabindex="0"
-            class="ref-tile ref-tile-audio ${selected ? 'is-selected' : ''} ${disabled ? 'is-disabled' : ''}"
-            data-action="${isVoice ? 'pick-voice' : 'pick-music'}"
+            class="ref-tile ref-tile-audio ${selected ? 'is-selected' : ''}"
+            data-action="pick-music"
             data-path="${escapeHtml(item.object_path)}"
           >
             <button
@@ -2006,7 +1958,7 @@ export class CreateDeckController {
               ${playing ? '■' : '▶'}
             </button>
             ${durLabel ? `<span class="ref-tile-badge">${escapeHtml(durLabel)}</span>` : ''}
-            <span aria-hidden="true" style="font-size:18px;line-height:1;">${isVoice ? '🎙' : '♫'}</span>
+            <span aria-hidden="true" style="font-size:18px;line-height:1;">♫</span>
             <span class="ref-tile-label">${escapeHtml(stripExt(item.name))}</span>
           </div>
         `;
@@ -2102,15 +2054,14 @@ export class CreateDeckController {
           turboBtn.setAttribute('aria-pressed', String(this.sceneDraft.renderProfile === 'turbo_8step'));
         }
         if (hintEl) {
-          hintEl.textContent = nowStylized ? 'STYLIZED: REALISM LORA OFF' : 'ALL 3 PROFILES READY';
+          hintEl.textContent = this._realismLockHintText(nowStylized);
         }
         const lcdBar = this.rootEl.querySelector('.lcd-cap-bar');
         if (lcdBar && this.mode === 'scene') {
           const visCount = this.sceneDraft.visualRefs.length;
-          const voiceCount = this.sceneDraft.voiceRefs.length;
-          const voiceSec = this._voiceTotalSec();
+          const audioLabel = this.sceneDraft.dialogueEnabled ? 'AUDIO: DIALOGUE' : 'AUDIO: NATIVE SFX';
           const profLbl = SCENE_PROFILE_LABELS[this.sceneDraft.renderProfile] || '30-STEP REALISM';
-          lcdBar.innerHTML = `<span>VISUAL [${pad2(visCount)}/09]</span><span>VOICES [${voiceCount}/3${voiceCount > 0 ? ` · ${voiceSec.toFixed(1)}S` : ''}]</span><span>${escapeHtml(profLbl)} · ${this.sceneDraft.numFrames}F</span>`;
+          lcdBar.innerHTML = `<span>VISUAL [${pad2(visCount)}/09]</span><span>${audioLabel}</span><span>${escapeHtml(profLbl)} · ${this.sceneDraft.numFrames}F</span>`;
         }
       }
     });
@@ -2137,7 +2088,6 @@ export class CreateDeckController {
     });
 
     q('[data-action="toggle-dialogue"]')?.addEventListener('click', () => {
-      if (this._isDialogueLockedByVoice()) return;
       this.sceneDraft.dialogueEnabled = !this.sceneDraft.dialogueEnabled;
       this.render();
     });
@@ -2260,8 +2210,6 @@ export class CreateDeckController {
         if (type === 'visual') {
           this.sceneDraft.visualRefs = this.sceneDraft.visualRefs.filter((r) => r.object_path !== path);
           this._reconcileRenderProfileForStyle();
-        } else if (type === 'voice') {
-          this.sceneDraft.voiceRefs = this.sceneDraft.voiceRefs.filter((r) => r.object_path !== path);
         } else if (type === 'music') {
           this.sceneDraft.musicRef = null;
         }
@@ -2281,14 +2229,6 @@ export class CreateDeckController {
       });
     });
 
-    this.rootEl.querySelectorAll('[data-action="pick-voice"]').forEach((el) => {
-      el.addEventListener('click', (ev) => {
-        if (ev.target.closest('[data-action="audition-audio"]')) return;
-        const item = lookupItem(this.library.voices, el.dataset.path);
-        if (item) this._toggleVoiceRef(item);
-      });
-    });
-
     this.rootEl.querySelectorAll('[data-action="pick-music"]').forEach((el) => {
       el.addEventListener('click', (ev) => {
         if (ev.target.closest('[data-action="audition-audio"]')) return;
@@ -2300,8 +2240,7 @@ export class CreateDeckController {
     this.rootEl.querySelectorAll('[data-action="audition-audio"]').forEach((btn) => {
       btn.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        const pool = [...this.library.voices, ...this.library.music];
-        const item = lookupItem(pool, btn.dataset.path);
+        const item = lookupItem(this.library.music, btn.dataset.path);
         if (item) this._toggleAuditionAudio(item);
       });
     });
